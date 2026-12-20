@@ -10,8 +10,14 @@ from __future__ import annotations
 
 import html
 import math
+import random
 from typing import Any
 
+from datumenv.worlds.engineering.obb9 import (
+    Obb9Annotation,
+    measure_svg_text,
+    normalize_angle_deg,
+)
 from datumenv.worlds.engineering.spec import DimensionCallout, PartSpec
 
 
@@ -338,3 +344,905 @@ def render_drawing_svg(
         f'{title_block}'
         f'</svg>'
     )
+
+
+def _clean_obb_text(text: str) -> str:
+    """Normalize non-Latin-1 technical glyphs to crisp vector-safe engineering text."""
+    out = (
+        str(text)
+        .replace("⌴", "CB ")
+        .replace("↧", " DP ")
+        .replace("⌖", "")
+        .replace("⊥", "")
+        .replace("◎", "")
+        .replace("∥", "")
+    )
+    return " ".join(out.split())
+
+
+def _obb_arrow(
+    tip_x: float,
+    tip_y: float,
+    angle_deg: float,
+    color: str,
+    collector: list[Obb9Annotation],
+    *,
+    view: str = "sheet",
+    length: float = 9.2,
+    width: float = 5.0,
+) -> str:
+    """Render an oriented filled arrowhead whose tip touches `(tip_x, tip_y)` pointing along `angle_deg`."""
+    ang = normalize_angle_deg(angle_deg)
+    rad = math.radians(ang)
+    ux, uy = math.cos(rad), math.sin(rad)
+    nx, ny = -uy, ux
+    bx, by = tip_x - length * ux, tip_y - length * uy
+    p1x, p1y = bx + (width / 2.0) * nx, by + (width / 2.0) * ny
+    p2x, p2y = bx - (width / 2.0) * nx, by - (width / 2.0) * ny
+    cx, cy = tip_x - 0.5 * length * ux, tip_y - 0.5 * length * uy
+    collector.append(
+        Obb9Annotation.create(
+            "arrowhead",
+            cx,
+            cy,
+            length + 1.6,
+            width + 1.6,
+            ang,
+            text="",
+            view=view,
+        )
+    )
+    return (
+        f'<polygon class="obb-arrowhead" '
+        f'points="{tip_x:.2f},{tip_y:.2f} {p1x:.2f},{p1y:.2f} {p2x:.2f},{p2y:.2f}" '
+        f'fill="{color}"/>'
+    )
+
+
+def _obb_text_stamp(
+    class_name: str,
+    cx: float,
+    cy: float,
+    text: str,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    font_size: float = 10.5,
+    angle_deg: float = 0.0,
+    view: str = "sheet",
+    boxed: bool = False,
+) -> str:
+    """Render centered, optionally rotated text with background halo and record exact OBB."""
+    clean = _clean_obb_text(text)
+    tw, th = measure_svg_text(clean, font_size)
+    if boxed:
+        tw += 4.0
+        th += 3.0
+    ang = normalize_angle_deg(angle_deg)
+    collector.append(
+        Obb9Annotation.create(
+            class_name,
+            cx,
+            cy,
+            tw,
+            th,
+            ang,
+            text=clean,
+            view=view,
+        )
+    )
+    stroke_attr = f' stroke="{color}" stroke-width="1.0"' if boxed else ""
+    transform = f' transform="rotate({ang:.2f} {cx:.2f} {cy:.2f})"' if abs(ang) > 1e-6 else ""
+    return (
+        f'<g class="obb-{_esc(class_name)}"{transform}>'
+        f'<rect x="{cx - tw / 2.0:.2f}" y="{cy - th / 2.0:.2f}" width="{tw:.2f}" height="{th:.2f}" '
+        f'fill="{bg_color}"{stroke_attr}/>'
+        f'<text x="{cx:.2f}" y="{cy + font_size * 0.34:.2f}" text-anchor="middle" '
+        f'font-size="{font_size:.1f}" font-weight="600" fill="{color}">{_esc(clean)}</text>'
+        f"</g>"
+    )
+
+
+def _obb_balloon(
+    cx: float,
+    cy: float,
+    label: str,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    view: str = "sheet",
+    r: float = 10.5,
+) -> str:
+    """Render a circled inspection balloon (`B01..B08`) and record its OBB."""
+    collector.append(
+        Obb9Annotation.create(
+            "balloon",
+            cx,
+            cy,
+            2.0 * r + 2.2,
+            2.0 * r + 2.2,
+            0.0,
+            text=label,
+            view=view,
+        )
+    )
+    return (
+        f'<g class="obb-balloon">'
+        f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="{r:.2f}" fill="{bg_color}" stroke="{color}" stroke-width="1.35"/>'
+        f'<text x="{cx:.2f}" y="{cy + 3.3:.2f}" text-anchor="middle" font-size="8.8" font-weight="700" fill="{color}">{_esc(label)}</text>'
+        f"</g>"
+    )
+
+
+def _obb_dim_h(
+    x1: float,
+    x2: float,
+    y_line: float,
+    y_ref: float,
+    text: str,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    balloon_id: str | None = None,
+    view: str = "front",
+    text_above: bool = True,
+) -> str:
+    """Render horizontal linear dimension with witness lines, two oriented arrowheads, text, and optional balloon."""
+    xa, xb = (x1, x2) if x1 <= x2 else (x2, x1)
+    span = xb - xa
+    ext_sign = -1.0 if y_line < y_ref else 1.0
+    parts = [
+        f'<line x1="{xa:.2f}" y1="{y_ref:.2f}" x2="{xa:.2f}" y2="{y_line + ext_sign * 5.0:.2f}" stroke="{color}" stroke-width="0.8"/>',
+        f'<line x1="{xb:.2f}" y1="{y_ref:.2f}" x2="{xb:.2f}" y2="{y_line + ext_sign * 5.0:.2f}" stroke="{color}" stroke-width="0.8"/>',
+        f'<line x1="{xa:.2f}" y1="{y_line:.2f}" x2="{xb:.2f}" y2="{y_line:.2f}" stroke="{color}" stroke-width="0.95"/>',
+    ]
+    if span >= 28.0:
+        parts.append(_obb_arrow(xa, y_line, 180.0, color, collector, view=view))
+        parts.append(_obb_arrow(xb, y_line, 0.0, color, collector, view=view))
+    else:
+        parts.append(f'<line x1="{xa - 15.0:.2f}" y1="{y_line:.2f}" x2="{xa:.2f}" y2="{y_line:.2f}" stroke="{color}" stroke-width="0.95"/>')
+        parts.append(f'<line x1="{xb:.2f}" y1="{y_line:.2f}" x2="{xb + 15.0:.2f}" y2="{y_line:.2f}" stroke="{color}" stroke-width="0.95"/>')
+        parts.append(_obb_arrow(xa, y_line, 0.0, color, collector, view=view))
+        parts.append(_obb_arrow(xb, y_line, 180.0, color, collector, view=view))
+
+    clean = _clean_obb_text(text)
+    if clean.upper().startswith("(RA ") or clean.upper().startswith("RA "):
+        clean = "3.2 REF"
+    tw, th = measure_svg_text(clean, 10.2)
+    tcx = 0.5 * (xa + xb)
+    tcy = (y_line - 5.2 - 0.5 * th) if text_above else (y_line + 5.2 + 0.5 * th)
+    parts.append(_obb_text_stamp("dimension", tcx, tcy, clean, color, bg_color, collector, font_size=10.2, angle_deg=0.0, view=view))
+    if balloon_id:
+        bcx = tcx + 0.5 * tw + 15.5
+        bcy = (y_line - 16.5) if text_above else (y_line + 16.5)
+        parts.append(_obb_balloon(bcx, bcy, balloon_id, color, bg_color, collector, view=view))
+    return "".join(parts)
+
+
+def _obb_dim_v(
+    x_line: float,
+    y1: float,
+    y2: float,
+    x_ref: float,
+    text: str,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    balloon_id: str | None = None,
+    view: str = "top",
+    text_left: bool = True,
+) -> str:
+    """Render vertical linear dimension (`-90°` rotated text) with two arrowheads and optional balloon."""
+    ya, yb = (y1, y2) if y1 <= y2 else (y2, y1)
+    span = yb - ya
+    ext_sign = -1.0 if x_line < x_ref else 1.0
+    parts = [
+        f'<line x1="{x_ref:.2f}" y1="{ya:.2f}" x2="{x_line + ext_sign * 5.0:.2f}" y2="{ya:.2f}" stroke="{color}" stroke-width="0.8"/>',
+        f'<line x1="{x_ref:.2f}" y1="{yb:.2f}" x2="{x_line + ext_sign * 5.0:.2f}" y2="{yb:.2f}" stroke="{color}" stroke-width="0.8"/>',
+        f'<line x1="{x_line:.2f}" y1="{ya:.2f}" x2="{x_line:.2f}" y2="{yb:.2f}" stroke="{color}" stroke-width="0.95"/>',
+    ]
+    if span >= 28.0:
+        parts.append(_obb_arrow(x_line, ya, -90.0, color, collector, view=view))
+        parts.append(_obb_arrow(x_line, yb, 90.0, color, collector, view=view))
+    else:
+        parts.append(f'<line x1="{x_line:.2f}" y1="{ya - 15.0:.2f}" x2="{x_line:.2f}" y2="{ya:.2f}" stroke="{color}" stroke-width="0.95"/>')
+        parts.append(f'<line x1="{x_line:.2f}" y1="{yb:.2f}" x2="{x_line:.2f}" y2="{yb + 15.0:.2f}" stroke="{color}" stroke-width="0.95"/>')
+        parts.append(_obb_arrow(x_line, ya, 90.0, color, collector, view=view))
+        parts.append(_obb_arrow(x_line, yb, -90.0, color, collector, view=view))
+
+    clean = _clean_obb_text(text)
+    if clean.upper().startswith("(RA ") or clean.upper().startswith("RA "):
+        clean = "3.2 REF"
+    tw, th = measure_svg_text(clean, 10.2)
+    tcy = 0.5 * (ya + yb)
+    tcx = (x_line - 5.2 - 0.5 * th) if text_left else (x_line + 5.2 + 0.5 * th)
+    parts.append(_obb_text_stamp("dimension", tcx, tcy, clean, color, bg_color, collector, font_size=10.2, angle_deg=-90.0, view=view))
+    if balloon_id:
+        bcx = (x_line - 17.5) if text_left else (x_line + 17.5)
+        bcy = tcy - 0.5 * tw - 15.5
+        parts.append(_obb_balloon(bcx, bcy, balloon_id, color, bg_color, collector, view=view))
+    return "".join(parts)
+
+
+def _obb_tilted_leader_dim(
+    tip_x: float,
+    tip_y: float,
+    outward_angle_deg: float,
+    leader_len: float,
+    text: str,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    view: str = "front",
+) -> str:
+    """Render an angled radial/diametric/chamfer leader dimension with tilted text OBB and oriented arrowhead."""
+    clean = _clean_obb_text(text)
+    tw, _ = measure_svg_text(clean, 9.8)
+    rad = math.radians(outward_angle_deg)
+    ux, uy = math.cos(rad), math.sin(rad)
+    dist = max(leader_len, 16.0 + 0.5 * tw)
+    tcx = tip_x + dist * ux
+    tcy = tip_y + dist * uy
+    text_angle = outward_angle_deg if ux >= 0.0 else normalize_angle_deg(outward_angle_deg + 180.0)
+    arrow_angle = normalize_angle_deg(outward_angle_deg + 180.0)
+    return "".join(
+        [
+            f'<line x1="{tip_x:.2f}" y1="{tip_y:.2f}" x2="{tcx:.2f}" y2="{tcy:.2f}" stroke="{color}" stroke-width="0.9"/>',
+            _obb_arrow(tip_x, tip_y, arrow_angle, color, collector, view=view),
+            _obb_text_stamp("dimension", tcx, tcy, clean, color, bg_color, collector, font_size=9.8, angle_deg=text_angle, view=view),
+        ]
+    )
+
+
+def _obb_thread_callout(
+    tip_x: float,
+    tip_y: float,
+    shelf_cx: float,
+    shelf_cy: float,
+    thread_text: str,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    view: str = "top",
+) -> str:
+    """Render a tapped-hole / thread specification callout (`M6x1.0`, `M8-6H`, `UNC`) with leader arrow."""
+    tw, th = measure_svg_text(thread_text, 10.0)
+    w_box = tw + 4.0
+    h_box = th + 2.0
+    knee_x = shelf_cx - 0.5 * w_box - 4.0 if shelf_cx >= tip_x else shelf_cx + 0.5 * w_box + 4.0
+    knee_y = shelf_cy
+    arrow_ang = math.degrees(math.atan2(tip_y - knee_y, tip_x - knee_x))
+    parts = [
+        f'<line x1="{tip_x:.2f}" y1="{tip_y:.2f}" x2="{knee_x:.2f}" y2="{knee_y:.2f}" stroke="{color}" stroke-width="0.9"/>',
+        _obb_arrow(tip_x, tip_y, arrow_ang, color, collector, view=view),
+        _obb_text_stamp("thread", shelf_cx, shelf_cy, thread_text, color, bg_color, collector, font_size=10.0, angle_deg=0.0, view=view),
+    ]
+    return "".join(parts)
+
+
+def _obb_gdt_frame(
+    cx: float,
+    cy: float,
+    symbol_kind: str,  # "position" | "perpendicularity" | "concentricity" | "parallelism"
+    tol_text: str,
+    datums: list[str],
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    leader_tip: tuple[float, float] | None = None,
+    angle_deg: float = 0.0,
+    view: str = "front",
+) -> str:
+    """Render a standards-compliant compartmentalized Feature Control Frame (`gdt`) with pure vector symbol."""
+    cell1_w = 20.0
+    tol_w, _ = measure_svg_text(tol_text, 9.8)
+    cell2_w = max(36.0, tol_w + 8.0)
+    datum_w = 18.0
+    total_w = cell1_w + cell2_w + datum_w * len(datums)
+    total_h = 20.0
+    ang = normalize_angle_deg(angle_deg)
+
+    parts: list[str] = []
+    if leader_tip is not None:
+        tx, ty = leader_tip
+        anchor_y = cy - 0.5 * total_h if ty <= cy else cy + 0.5 * total_h
+        parts.append(f'<line x1="{tx:.2f}" y1="{ty:.2f}" x2="{cx:.2f}" y2="{anchor_y:.2f}" stroke="{color}" stroke-width="0.9"/>')
+        arr_ang = math.degrees(math.atan2(ty - anchor_y, tx - cx))
+        parts.append(_obb_arrow(tx, ty, arr_ang, color, collector, view=view))
+
+    sym_map = {
+        "position": "POS",
+        "perpendicularity": "PERP",
+        "concentricity": "CONC",
+        "parallelism": "PAR",
+    }
+    label_str = "|".join([sym_map.get(symbol_kind, "POS"), tol_text, *datums])
+    collector.append(
+        Obb9Annotation.create(
+            "gdt",
+            cx,
+            cy,
+            total_w + 2.4,
+            total_h + 2.4,
+            ang,
+            text=label_str,
+            view=view,
+        )
+    )
+
+    x0 = cx - 0.5 * total_w
+    y0 = cy - 0.5 * total_h
+    scx = x0 + 0.5 * cell1_w
+    scy = cy
+    sym_svg: list[str] = []
+    if symbol_kind == "perpendicularity":
+        sym_svg.append(f'<line x1="{scx - 6.0:.2f}" y1="{scy + 5.2:.2f}" x2="{scx + 6.0:.2f}" y2="{scy + 5.2:.2f}" stroke="{color}" stroke-width="1.35"/>')
+        sym_svg.append(f'<line x1="{scx:.2f}" y1="{scy - 5.5:.2f}" x2="{scx:.2f}" y2="{scy + 5.2:.2f}" stroke="{color}" stroke-width="1.35"/>')
+    elif symbol_kind == "concentricity":
+        sym_svg.append(f'<circle cx="{scx:.2f}" cy="{scy:.2f}" r="5.5" fill="none" stroke="{color}" stroke-width="1.2"/>')
+        sym_svg.append(f'<circle cx="{scx:.2f}" cy="{scy:.2f}" r="2.5" fill="none" stroke="{color}" stroke-width="1.2"/>')
+    elif symbol_kind == "parallelism":
+        sym_svg.append(f'<line x1="{scx - 4.5:.2f}" y1="{scy + 5.2:.2f}" x2="{scx - 0.5:.2f}" y2="{scy - 5.2:.2f}" stroke="{color}" stroke-width="1.3"/>')
+        sym_svg.append(f'<line x1="{scx + 0.5:.2f}" y1="{scy + 5.2:.2f}" x2="{scx + 4.5:.2f}" y2="{scy - 5.2:.2f}" stroke="{color}" stroke-width="1.3"/>')
+    else:
+        sym_svg.append(f'<circle cx="{scx:.2f}" cy="{scy:.2f}" r="4.8" fill="none" stroke="{color}" stroke-width="1.2"/>')
+        sym_svg.append(f'<line x1="{scx - 7.0:.2f}" y1="{scy:.2f}" x2="{scx + 7.0:.2f}" y2="{scy:.2f}" stroke="{color}" stroke-width="1.1"/>')
+        sym_svg.append(f'<line x1="{scx:.2f}" y1="{scy - 7.0:.2f}" x2="{scx:.2f}" y2="{scy + 7.0:.2f}" stroke="{color}" stroke-width="1.1"/>')
+
+    cells = [
+        f'<rect x="{x0:.2f}" y="{y0:.2f}" width="{total_w:.2f}" height="{total_h:.2f}" fill="{bg_color}" stroke="{color}" stroke-width="1.3"/>',
+        *sym_svg,
+        f'<line x1="{x0 + cell1_w:.2f}" y1="{y0:.2f}" x2="{x0 + cell1_w:.2f}" y2="{y0 + total_h:.2f}" stroke="{color}" stroke-width="1.1"/>',
+        f'<text x="{x0 + cell1_w + 0.5 * cell2_w:.2f}" y="{cy + 3.4:.2f}" text-anchor="middle" font-size="9.8" font-weight="600" fill="{color}">{_esc(tol_text)}</text>',
+    ]
+    cur_x = x0 + cell1_w + cell2_w
+    for d_lbl in datums:
+        cells.append(f'<line x1="{cur_x:.2f}" y1="{y0:.2f}" x2="{cur_x:.2f}" y2="{y0 + total_h:.2f}" stroke="{color}" stroke-width="1.1"/>')
+        cells.append(
+            f'<text x="{cur_x + 0.5 * datum_w:.2f}" y="{cy + 3.5:.2f}" text-anchor="middle" font-size="10.0" font-weight="700" fill="{color}">{_esc(d_lbl)}</text>'
+        )
+        cur_x += datum_w
+
+    transform = f' transform="rotate({ang:.2f} {cx:.2f} {cy:.2f})"' if abs(ang) > 1e-6 else ""
+    parts.append(f'<g class="obb-gdt"{transform}>{"".join(cells)}</g>')
+    return "".join(parts)
+
+
+def _obb_datum_symbol(
+    attach_x: float,
+    attach_y: float,
+    label: str,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    orientation: str = "bottom",  # "bottom" | "top" | "right" | "left"
+    view: str = "front",
+) -> str:
+    """Render a complete datum feature symbol (triangle + stem + boxed letter) as one unified OBB."""
+    # Local frame at angle 0 ("bottom"): attachment edge at y = -19, box bottom at y = +19 (total h=38, w=20)
+    rot_map = {"bottom": 0.0, "left": 90.0, "top": 180.0, "right": -90.0}
+    rot_deg = rot_map.get(orientation, 0.0)
+    rad = math.radians(rot_deg)
+    # Offset from attachment point (0, -19) to center (0, 0) in local frame is (0, +19)
+    cx = attach_x - 19.0 * math.sin(rad)
+    cy = attach_y + 19.0 * math.cos(rad)
+    obb_ang = 0.0 if orientation in ("bottom", "top") else 90.0
+    collector.append(
+        Obb9Annotation.create(
+            "datum",
+            cx,
+            cy,
+            21.0,
+            40.0,
+            obb_ang,
+            text=label,
+            view=view,
+        )
+    )
+    # Triangle + stem rotated around (cx, cy), while letter stays upright at box center!
+    box_local_y = 10.0
+    bcx = cx - box_local_y * math.sin(rad)
+    bcy = cy + box_local_y * math.cos(rad)
+    return (
+        f'<g class="obb-datum">'
+        f'<g transform="rotate({rot_deg:.2f} {cx:.2f} {cy:.2f})">'
+        f'<polygon points="{cx - 6.0:.2f},{cy - 19.0:.2f} {cx + 6.0:.2f},{cy - 19.0:.2f} {cx:.2f},{cy - 10.0:.2f}" fill="{color}"/>'
+        f'<line x1="{cx:.2f}" y1="{cy - 10.0:.2f}" x2="{cx:.2f}" y2="{cy + 1.0:.2f}" stroke="{color}" stroke-width="1.25"/>'
+        f'<rect x="{cx - 9.0:.2f}" y="{cy + 1.0:.2f}" width="18.0" height="18.0" fill="{bg_color}" stroke="{color}" stroke-width="1.35"/>'
+        f"</g>"
+        f'<text x="{bcx:.2f}" y="{bcy + 3.8:.2f}" text-anchor="middle" font-size="11.0" font-weight="700" fill="{color}">{_esc(label)}</text>'
+        f"</g>"
+    )
+
+
+def _obb_roughness_symbol(
+    cx: float,
+    cy: float,
+    ra_text: str,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    angle_deg: float = 0.0,
+    view: str = "front",
+) -> str:
+    """Render an ISO 1302 / GB/T 131 surface roughness checkmark symbol (`Ra 0.8`..`Ra 3.2`) at `angle_deg`."""
+    w_box, h_box = 56.0, 22.0
+    ang = normalize_angle_deg(angle_deg)
+    collector.append(
+        Obb9Annotation.create(
+            "roughness",
+            cx,
+            cy,
+            w_box,
+            h_box,
+            ang,
+            text=ra_text,
+            view=view,
+        )
+    )
+    x0 = cx - 0.5 * w_box
+    y0 = cy - 0.5 * h_box
+    transform = f' transform="rotate({ang:.2f} {cx:.2f} {cy:.2f})"' if abs(ang) > 1e-6 else ""
+    return (
+        f'<g class="obb-roughness"{transform}>'
+        f'<rect x="{x0:.2f}" y="{y0:.2f}" width="{w_box:.2f}" height="{h_box:.2f}" fill="{bg_color}"/>'
+        f'<polyline points="{x0 + 3.0:.2f},{y0 + 13.0:.2f} {x0 + 8.5:.2f},{y0 + 20.0:.2f} {x0 + 17.5:.2f},{y0 + 5.5:.2f} {x0 + 53.0:.2f},{y0 + 5.5:.2f}" '
+        f'fill="none" stroke="{color}" stroke-width="1.25"/>'
+        f'<line x1="{x0 + 4.2:.2f}" y1="{y0 + 13.0:.2f}" x2="{x0 + 13.2:.2f}" y2="{y0 + 13.0:.2f}" stroke="{color}" stroke-width="1.2"/>'
+        f'<text x="{x0 + 35.5:.2f}" y="{y0 + 15.8:.2f}" text-anchor="middle" font-size="8.8" font-weight="600" fill="{color}">{_esc(ra_text)}</text>'
+        f"</g>"
+    )
+
+
+def _obb_handwritten_revision(
+    cx: float,
+    cy: float,
+    old_val: str,
+    new_val: str,
+    rng: random.Random,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+) -> str:
+    """Render a shopfloor / ECO handwritten redline revision target (struck value + pen-stroke replacement)."""
+    ink = rng.choice(["#B91C1C", "#1E40AF"])
+    ang = round(rng.uniform(-7.5, 7.5), 2)
+    w_box, h_box = 84.0, 28.0
+    collector.append(
+        Obb9Annotation.create(
+            "handwritten_revision",
+            cx,
+            cy,
+            w_box,
+            h_box,
+            ang,
+            text=new_val,
+            view="sheet",
+        )
+    )
+    x0 = cx - 0.5 * w_box
+    y0 = cy - 0.5 * h_box
+    j1 = rng.uniform(-1.2, 1.2)
+    j2 = rng.uniform(-1.2, 1.2)
+    # Multi-segment freehand cloud/underline + delta + struck printed value + handwritten value
+    return (
+        f'<g class="obb-handwritten-revision" transform="rotate({ang:.2f} {cx:.2f} {cy:.2f})">'
+        f'<rect x="{x0:.2f}" y="{y0:.2f}" width="{w_box:.2f}" height="{h_box:.2f}" fill="{bg_color}"/>'
+        f'<text x="{x0 + 18.0:.2f}" y="{cy + 4.0:.2f}" text-anchor="middle" font-size="10.0" font-weight="600" fill="#374151">{_esc(old_val)}</text>'
+        f'<line x1="{x0 + 4.0:.2f}" y1="{y0 + 21.0 + j1:.2f}" x2="{x0 + 33.0:.2f}" y2="{y0 + 7.0 + j2:.2f}" stroke="{ink}" stroke-width="1.8"/>'
+        f'<line x1="{x0 + 5.0:.2f}" y1="{y0 + 23.5 + j2:.2f}" x2="{x0 + 34.0:.2f}" y2="{y0 + 9.5 + j1:.2f}" stroke="{ink}" stroke-width="1.3"/>'
+        f'<polygon points="{x0 + 38.0:.2f},{y0 + 20.0:.2f} {x0 + 46.0:.2f},{y0 + 20.0:.2f} {x0 + 42.0:.2f},{y0 + 12.0:.2f}" fill="none" stroke="{ink}" stroke-width="1.4"/>'
+        f'<text x="{x0 + 64.0:.2f}" y="{cy + 3.5:.2f}" text-anchor="middle" font-size="11.2" font-weight="700" fill="{ink}">{_esc(new_val)}</text>'
+        f'<polyline points="{x0 + 47.0:.2f},{y0 + 22.5:.2f} {x0 + 58.0:.2f},{y0 + 21.2 + j1:.2f} {x0 + 71.0:.2f},{y0 + 22.8 + j2:.2f} {x0 + 80.0:.2f},{y0 + 21.4:.2f}" '
+        f'fill="none" stroke="{ink}" stroke-width="1.5"/>'
+        f"</g>"
+    )
+
+
+def _obb_view_boxes(projection: str) -> dict[str, tuple[float, float, float, float]]:
+    if projection == "third_angle":
+        return {
+            "top": (265.0, 175.0, 320.0, 190.0),
+            "front": (265.0, 445.0, 320.0, 190.0),
+            "side": (745.0, 380.0, 280.0, 190.0),
+        }
+    return {
+        "front": (265.0, 175.0, 320.0, 190.0),
+        "top": (265.0, 445.0, 320.0, 190.0),
+        "side": (745.0, 175.0, 280.0, 190.0),
+    }
+
+
+def _render_plate_views_obb(
+    spec: PartSpec,
+    dims: dict[str, DimensionCallout],
+    boxes: dict[str, tuple[float, float, float, float]],
+    pal: dict[str, str],
+    collector: list[Obb9Annotation],
+) -> str:
+    p = spec.params
+    L, W, T = p["length"], p["width"], p["thickness"]
+    px, py = p["pitch_x"], p["pitch_y"]
+    hd, cbd = p["hole_d"], p["cbore_d"]
+    sw, sl = p["slot_w"], p["slot_l"]
+
+    scale = min(185.0 / L, 102.0 / W)
+    out_c, dim_c, ctr_c, hid_c, bg_c = (
+        pal["outline_color"],
+        pal["dim_color"],
+        pal["center_color"],
+        pal["hidden_color"],
+        pal["bg"],
+    )
+    elems: list[str] = []
+
+    # Top view
+    tcx, tcy, _, _ = boxes["top"]
+    rw, rh = L * scale, W * scale
+    x0, y0 = tcx - rw / 2.0, tcy - rh / 2.0
+    elems.append(f'<rect x="{x0:.1f}" y="{y0:.1f}" width="{rw:.1f}" height="{rh:.1f}" fill="none" stroke="{out_c}" stroke-width="2.0"/>')
+    elems.append(f'<line x1="{x0 - 10:.1f}" y1="{tcy:.1f}" x2="{x0 + rw + 10:.1f}" y2="{tcy:.1f}" stroke="{ctr_c}" stroke-width="0.8" stroke-dasharray="10,3,2,3"/>')
+    elems.append(f'<line x1="{tcx:.1f}" y1="{y0 - 10:.1f}" x2="{tcx:.1f}" y2="{y0 + rh + 10:.1f}" stroke="{ctr_c}" stroke-width="0.8" stroke-dasharray="10,3,2,3"/>')
+    sl_px, sw_px = sl * scale, sw * scale
+    elems.append(f'<rect x="{tcx - sl_px / 2:.1f}" y="{tcy - sw_px / 2:.1f}" width="{sl_px:.1f}" height="{sw_px:.1f}" rx="{sw_px / 2:.1f}" ry="{sw_px / 2:.1f}" fill="none" stroke="{out_c}" stroke-width="1.6"/>')
+    for sx in (-0.5, 0.5):
+        for sy in (-0.5, 0.5):
+            hx = tcx + sx * px * scale
+            hy = tcy + sy * py * scale
+            elems.append(f'<circle cx="{hx:.1f}" cy="{hy:.1f}" r="{max(2.5, hd * scale / 2):.1f}" fill="none" stroke="{out_c}" stroke-width="1.5"/>')
+            elems.append(f'<circle cx="{hx:.1f}" cy="{hy:.1f}" r="{max(4.5, cbd * scale / 2):.1f}" fill="none" stroke="{out_c}" stroke-width="1.1"/>')
+
+    if "D02" in dims:
+        elems.append(_obb_dim_v(x0 - 26.0, y0, y0 + rh, x0, dims["D02"].display_text, dim_c, bg_c, collector, balloon_id=dims["D02"].balloon_id, view="top", text_left=True))
+    if "D04" in dims:
+        elems.append(_obb_dim_h(tcx - px * scale / 2.0, tcx + px * scale / 2.0, y0 - 20.0, y0, dims["D04"].display_text, dim_c, bg_c, collector, balloon_id=dims["D04"].balloon_id, view="top", text_above=True))
+    if "D05" in dims:
+        elems.append(_obb_dim_v(x0 + rw + 26.0, tcy - py * scale / 2.0, tcy + py * scale / 2.0, x0 + rw, dims["D05"].display_text, dim_c, bg_c, collector, balloon_id=dims["D05"].balloon_id, view="top", text_left=False))
+
+    # Tapped pilot / mounting thread callout (Class 1: thread)
+    is_imperial = spec.revision.standard == "asme" or spec.revision.unit == "inch"
+    th_label = "4x1/4-20 UNC-2B" if is_imperial else f"4xM{max(5, int(round(hd)))}x1.0-6H"
+    hx_br = tcx + 0.5 * px * scale
+    hy_br = tcy + 0.5 * py * scale
+    elems.append(_obb_thread_callout(hx_br, hy_br, x0 + rw + 68.0, y0 + rh + 24.0, th_label, dim_c, bg_c, collector, view="top"))
+
+    # Slot GD&T Feature Control Frame (Class 2: gdt)
+    elems.append(
+        _obb_gdt_frame(
+            tcx - 10.0,
+            y0 + rh + 32.0,
+            "position",
+            "Ø0.05",
+            ["A", "B"],
+            dim_c,
+            bg_c,
+            collector,
+            leader_tip=(tcx - 10.0, y0 + rh),
+            view="top",
+        )
+    )
+    # Cutting-plane tag A-A (Class 7: section_tag)
+    elems.append(_obb_text_stamp("section_tag", x0 - 26.0, y0 + rh + 28.0, "A-A", out_c, bg_c, collector, font_size=10.2, view="top", boxed=True))
+
+    # Front view
+    fcx, fcy, _, _ = boxes["front"]
+    ft_px = max(28.0, T * scale * 1.5)
+    fx0, fy0 = fcx - rw / 2.0, fcy - ft_px / 2.0
+    elems.append(f'<rect x="{fx0:.1f}" y="{fy0:.1f}" width="{rw:.1f}" height="{ft_px:.1f}" fill="none" stroke="{out_c}" stroke-width="2.0"/>')
+    for sx in (-0.5, 0.5):
+        hx = fcx + sx * px * scale
+        elems.append(f'<line x1="{hx - hd * scale / 2:.1f}" y1="{fy0:.1f}" x2="{hx - hd * scale / 2:.1f}" y2="{fy0 + ft_px:.1f}" stroke="{hid_c}" stroke-width="1.0" stroke-dasharray="4,3"/>')
+        elems.append(f'<line x1="{hx + hd * scale / 2:.1f}" y1="{fy0:.1f}" x2="{hx + hd * scale / 2:.1f}" y2="{fy0 + ft_px:.1f}" stroke="{hid_c}" stroke-width="1.0" stroke-dasharray="4,3"/>')
+
+    if "D01" in dims:
+        elems.append(_obb_dim_h(fx0, fx0 + rw, fy0 - 22.0, fy0, dims["D01"].display_text, dim_c, bg_c, collector, balloon_id=dims["D01"].balloon_id, view="front", text_above=True))
+    chamfer_txt = dims["D08"].display_text if "D08" in dims else "(C1.0 TYP)"
+    elems.append(_obb_tilted_leader_dim(fx0 + rw, fy0 + 5.0, 26.0, 44.0, chamfer_txt, dim_c, bg_c, collector, view="front"))
+    elems.append(_obb_datum_symbol(fcx - 38.0, fy0 + ft_px, "A", out_c, bg_c, collector, orientation="bottom", view="front"))
+    elems.append(_obb_roughness_symbol(fcx + 38.0, fy0 + ft_px + 14.0, "Ra 3.2", out_c, bg_c, collector, angle_deg=0.0, view="front"))
+
+    # Side Section A-A view
+    scx, scy, _, _ = boxes["side"]
+    sw_v = W * scale
+    sx0, sy0 = scx - sw_v / 2.0, scy - ft_px / 2.0
+    elems.append(f'<rect x="{sx0:.1f}" y="{sy0:.1f}" width="{sw_v:.1f}" height="{ft_px:.1f}" fill="url(#hatch45)" stroke="{out_c}" stroke-width="2.0"/>')
+    elems.append(_obb_text_stamp("section_tag", scx, sy0 - 34.0, "SECTION A-A", out_c, bg_c, collector, font_size=10.8, view="side"))
+    if "D03" in dims:
+        elems.append(_obb_dim_v(sx0 - 26.0, sy0, sy0 + ft_px, sx0, dims["D03"].display_text, dim_c, bg_c, collector, balloon_id=dims["D03"].balloon_id, view="side", text_left=True))
+    elems.append(_obb_datum_symbol(sx0 + sw_v, scy, "B", out_c, bg_c, collector, orientation="right", view="side"))
+    elems.append(_obb_roughness_symbol(sx0 + sw_v + 62.0, scy, "Ra 1.6", out_c, bg_c, collector, angle_deg=-90.0, view="side"))
+    return "".join(elems)
+
+
+def _render_flange_views_obb(
+    spec: PartSpec,
+    dims: dict[str, DimensionCallout],
+    boxes: dict[str, tuple[float, float, float, float]],
+    pal: dict[str, str],
+    collector: list[Obb9Annotation],
+) -> str:
+    p = spec.params
+    bd, boss_d, bore_d, pcd = p["base_d"], p["boss_d"], p["bore_d"], p["pcd"]
+    bh, th = p["base_h"], p["total_h"]
+    nb = int(p["n_bolts"])
+    bolt_d = p["bolt_d"]
+
+    scale = min(144.0 / bd, 130.0 / max(bd, th * 2.4))
+    out_c, dim_c, ctr_c, bg_c = pal["outline_color"], pal["dim_color"], pal["center_color"], pal["bg"]
+    elems: list[str] = []
+
+    # Front circular view
+    fcx, fcy, _, _ = boxes["front"]
+    r_base, r_boss, r_bore, r_pcd = bd * scale / 2.0, boss_d * scale / 2.0, bore_d * scale / 2.0, pcd * scale / 2.0
+    for rad_c, sw_c in ((r_base, 2.0), (r_boss, 1.7), (r_bore, 1.7)):
+        elems.append(f'<circle cx="{fcx:.1f}" cy="{fcy:.1f}" r="{rad_c:.1f}" fill="none" stroke="{out_c}" stroke-width="{sw_c}"/>')
+    elems.append(f'<circle cx="{fcx:.1f}" cy="{fcy:.1f}" r="{r_pcd:.1f}" fill="none" stroke="{ctr_c}" stroke-width="0.9" stroke-dasharray="9,3,2,3"/>')
+    elems.append(f'<line x1="{fcx - r_base - 12:.1f}" y1="{fcy:.1f}" x2="{fcx + r_base + 12:.1f}" y2="{fcy:.1f}" stroke="{ctr_c}" stroke-width="0.8" stroke-dasharray="10,3,2,3"/>')
+    elems.append(f'<line x1="{fcx:.1f}" y1="{fcy - r_base - 12:.1f}" x2="{fcx:.1f}" y2="{fcy + r_base + 12:.1f}" stroke="{ctr_c}" stroke-width="0.8" stroke-dasharray="10,3,2,3"/>')
+    for i in range(nb):
+        ang = 2.0 * math.pi * i / nb + math.pi / 4.0
+        hx = fcx + r_pcd * math.cos(ang)
+        hy = fcy + r_pcd * math.sin(ang)
+        elems.append(f'<circle cx="{hx:.1f}" cy="{hy:.1f}" r="{max(3.0, bolt_d * scale / 2):.1f}" fill="none" stroke="{out_c}" stroke-width="1.4"/>')
+
+    if "D01" in dims:
+        elems.append(_obb_dim_h(fcx - r_base, fcx + r_base, fcy - r_base - 20.0, fcy - r_base, dims["D01"].display_text, dim_c, bg_c, collector, balloon_id=dims["D01"].balloon_id, view="front", text_above=True))
+    pcd_txt = dims["D06"].display_text if "D06" in dims else f"PCD Ø{pcd:.1f}"
+    elems.append(
+        _obb_tilted_leader_dim(
+            fcx + r_pcd * math.cos(math.radians(28.0)),
+            fcy + r_pcd * math.sin(math.radians(28.0)),
+            28.0,
+            max(58.0, r_base - r_pcd + 46.0),
+            pcd_txt,
+            dim_c,
+            bg_c,
+            collector,
+            view="front",
+        )
+    )
+    is_imperial = spec.revision.standard == "asme" or spec.revision.unit == "inch"
+    th_label = f"{nb}x1/4-20 UNC-2B" if is_imperial else f"{nb}xM{max(5, int(round(bolt_d)))}-6H EQS"
+    hx_bl = fcx - r_pcd * 0.7071
+    hy_bl = fcy + r_pcd * 0.7071
+    elems.append(_obb_thread_callout(hx_bl, hy_bl, fcx - r_base - 48.0, fcy + r_base + 14.0, th_label, dim_c, bg_c, collector, view="front"))
+    elems.append(_obb_text_stamp("section_tag", fcx + 12.0, fcy + r_base + 22.0, "A-A", out_c, bg_c, collector, font_size=10.2, view="front", boxed=True))
+
+    # Auxiliary Boss & Bore Seating View in third orthographic slot (`boxes["top"]`)
+    acx, acy, _, _ = boxes["top"]
+    elems.append(f'<circle cx="{acx:.1f}" cy="{acy:.1f}" r="{r_boss:.1f}" fill="none" stroke="{out_c}" stroke-width="1.9"/>')
+    elems.append(f'<circle cx="{acx:.1f}" cy="{acy:.1f}" r="{r_bore:.1f}" fill="none" stroke="{out_c}" stroke-width="1.7"/>')
+    elems.append(_obb_text_stamp("section_tag", acx, acy - r_boss - 34.0, "DETAIL B (2:1)", out_c, bg_c, collector, font_size=10.2, view="top"))
+    if "D04" in dims:
+        elems.append(_obb_dim_h(acx - r_boss, acx + r_boss, acy + r_boss + 20.0, acy + r_boss, dims["D04"].display_text, dim_c, bg_c, collector, balloon_id=dims["D04"].balloon_id, view="top", text_above=False))
+    elems.append(
+        _obb_gdt_frame(
+            acx + r_boss + 68.0,
+            acy - 16.0,
+            "concentricity",
+            "Ø0.03",
+            ["A", "B"],
+            dim_c,
+            bg_c,
+            collector,
+            leader_tip=(acx + r_boss, acy - 16.0),
+            view="top",
+        )
+    )
+    elems.append(_obb_roughness_symbol(acx - r_boss - 42.0, acy, "Ra 0.8", out_c, bg_c, collector, angle_deg=-90.0, view="top"))
+
+    # Full Section A-A in Side view slot
+    scx, scy, _, _ = boxes["side"]
+    h_scale = min(106.0 / th, scale * 1.55)
+    bh_px, th_px = bh * h_scale, th * h_scale
+    y_bot = scy + th_px / 2.0
+    y_top = y_bot - th_px
+    y_step = y_bot - bh_px
+    for sign in (-1, 1):
+        x_in = scx + sign * r_bore
+        x_boss = scx + sign * r_boss
+        x_out = scx + sign * r_base
+        pts = f"{x_in:.1f},{y_bot:.1f} {x_out:.1f},{y_bot:.1f} {x_out:.1f},{y_step:.1f} {x_boss:.1f},{y_step:.1f} {x_boss:.1f},{y_top:.1f} {x_in:.1f},{y_top:.1f}"
+        elems.append(f'<polygon points="{pts}" fill="url(#hatch45)" stroke="{out_c}" stroke-width="1.9"/>')
+    elems.append(f'<line x1="{scx:.1f}" y1="{y_top - 10:.1f}" x2="{scx:.1f}" y2="{y_bot + 10:.1f}" stroke="{ctr_c}" stroke-width="0.9" stroke-dasharray="10,3,2,3"/>')
+    elems.append(_obb_text_stamp("section_tag", scx, y_top - 34.0, "SECTION A-A", out_c, bg_c, collector, font_size=10.8, view="side"))
+
+    if "D02" in dims:
+        elems.append(_obb_dim_v(scx + r_base + 26.0, y_step, y_bot, scx + r_base, dims["D02"].display_text, dim_c, bg_c, collector, balloon_id=dims["D02"].balloon_id, view="side", text_left=False))
+    if "D03" in dims:
+        elems.append(_obb_dim_v(scx - r_base - 26.0, y_top, y_bot, scx - r_base, dims["D03"].display_text, dim_c, bg_c, collector, balloon_id=dims["D03"].balloon_id, view="side", text_left=True))
+    bore_txt = f"Ø{bore_d:.1f}{spec.mating_context.get('bore_fit', 'H7')}"
+    b_id = dims["D05"].balloon_id if "D05" in dims else None
+    elems.append(_obb_dim_h(scx - r_bore, scx + r_bore, y_bot + 20.0, y_bot, bore_txt, dim_c, bg_c, collector, balloon_id=b_id, view="side", text_above=False))
+    elems.append(_obb_datum_symbol(scx - r_base + 2.0, y_bot, "A", out_c, bg_c, collector, orientation="bottom", view="side"))
+    elems.append(_obb_datum_symbol(scx + r_boss, y_top + 12.0, "B", out_c, bg_c, collector, orientation="right", view="side"))
+    elems.append(_obb_roughness_symbol(scx + r_base + 84.0, y_bot + 24.0, "Ra 1.6", out_c, bg_c, collector, angle_deg=0.0, view="side"))
+    return "".join(elems)
+
+
+def _render_bracket_views_obb(
+    spec: PartSpec,
+    dims: dict[str, DimensionCallout],
+    boxes: dict[str, tuple[float, float, float, float]],
+    pal: dict[str, str],
+    collector: list[Obb9Annotation],
+) -> str:
+    p = spec.params
+    bl, bw, uh, wt = p["base_l"], p["base_w"], p["upright_h"], p["wall_t"]
+    scale = min(175.0 / bl, 108.0 / uh, 102.0 / bw)
+    out_c, dim_c, ctr_c, bg_c = pal["outline_color"], pal["dim_color"], pal["center_color"], pal["bg"]
+    elems: list[str] = []
+
+    # Front L-profile + gusset rib
+    fcx, fcy, _, _ = boxes["front"]
+    l_px, h_px, t_px = bl * scale, uh * scale, wt * scale
+    x0, y_bot = fcx - l_px / 2.0, fcy + h_px / 2.0
+    y_top = y_bot - h_px
+    pts = f"{x0:.1f},{y_bot:.1f} {x0 + l_px:.1f},{y_bot:.1f} {x0 + l_px:.1f},{y_bot - t_px:.1f} {x0 + t_px:.1f},{y_bot - t_px:.1f} {x0 + t_px:.1f},{y_top:.1f} {x0:.1f},{y_top:.1f}"
+    elems.append(f'<polygon points="{pts}" fill="none" stroke="{out_c}" stroke-width="2.0"/>')
+    elems.append(f'<line x1="{x0 + t_px:.1f}" y1="{y_top + 10:.1f}" x2="{x0 + l_px - 10:.1f}" y2="{y_bot - t_px:.1f}" stroke="{out_c}" stroke-width="1.6"/>')
+
+    if "D01" in dims:
+        elems.append(_obb_dim_h(x0, x0 + l_px, y_bot + 20.0, y_bot, dims["D01"].display_text, dim_c, bg_c, collector, balloon_id=dims["D01"].balloon_id, view="front", text_above=False))
+    if "D03" in dims:
+        elems.append(_obb_dim_v(x0 - 26.0, y_top, y_bot, x0, dims["D03"].display_text, dim_c, bg_c, collector, balloon_id=dims["D03"].balloon_id, view="front", text_left=True))
+    fillet_txt = dims["D06"].display_text if "D06" in dims else f"R{p['fillet_r']:.1f}"
+    elems.append(
+        _obb_tilted_leader_dim(
+            x0 + t_px + 0.46 * (l_px - t_px),
+            y_top + 0.48 * h_px,
+            -30.0,
+            48.0,
+            fillet_txt,
+            dim_c,
+            bg_c,
+            collector,
+            view="front",
+        )
+    )
+    elems.append(_obb_datum_symbol(x0 + 0.5 * t_px, y_top, "B", out_c, bg_c, collector, orientation="top", view="front"))
+    elems.append(_obb_roughness_symbol(x0 + l_px + 42.0, y_bot - 8.0, "Ra 3.2", out_c, bg_c, collector, angle_deg=0.0, view="front"))
+
+    # Top view
+    tcx, tcy, _, _ = boxes["top"]
+    w_px = bw * scale
+    tx0, ty0 = tcx - l_px / 2.0, tcy - w_px / 2.0
+    elems.append(f'<rect x="{tx0:.1f}" y="{ty0:.1f}" width="{l_px:.1f}" height="{w_px:.1f}" fill="none" stroke="{out_c}" stroke-width="2.0"/>')
+    elems.append(f'<line x1="{tx0 + t_px:.1f}" y1="{ty0:.1f}" x2="{tx0 + t_px:.1f}" y2="{ty0 + w_px:.1f}" stroke="{out_c}" stroke-width="1.5"/>')
+    rt_px = max(6.0, p["rib_t"] * scale)
+    elems.append(f'<rect x="{tx0 + t_px:.1f}" y="{tcy - rt_px / 2:.1f}" width="{l_px - t_px - 10:.1f}" height="{rt_px:.1f}" fill="none" stroke="{out_c}" stroke-width="1.3"/>')
+    for sy in (-0.28, 0.28):
+        elems.append(f'<circle cx="{tx0 + l_px * 0.68:.1f}" cy="{tcy + sy * w_px:.1f}" r="{max(3.5, p["base_hole_d"] * scale / 2):.1f}" fill="none" stroke="{out_c}" stroke-width="1.4"/>')
+
+    if "D02" in dims:
+        elems.append(_obb_dim_v(tx0 - 26.0, ty0, ty0 + w_px, tx0, dims["D02"].display_text, dim_c, bg_c, collector, balloon_id=dims["D02"].balloon_id, view="top", text_left=True))
+    is_imperial = spec.revision.standard == "asme" or spec.revision.unit == "inch"
+    th_label = "2x1/4-20 UNC-2B" if is_imperial else f"2xM{max(5, int(round(p['base_hole_d'])))}x1.0-6H"
+    elems.append(_obb_thread_callout(tx0 + l_px * 0.68, tcy - 0.28 * w_px, tx0 + l_px + 64.0, ty0 - 12.0, th_label, dim_c, bg_c, collector, view="top"))
+    elems.append(
+        _obb_gdt_frame(
+            tcx + 22.0,
+            ty0 + w_px + 30.0,
+            "position",
+            "Ø0.08",
+            ["A", "B", "C"],
+            dim_c,
+            bg_c,
+            collector,
+            leader_tip=(tcx + 22.0, ty0 + w_px),
+            view="top",
+        )
+    )
+    elems.append(_obb_text_stamp("section_tag", tx0 - 24.0, ty0 + w_px + 26.0, "B-B", out_c, bg_c, collector, font_size=10.2, view="top", boxed=True))
+
+    # Side view (YZ upright face / Section B-B)
+    scx, scy, _, _ = boxes["side"]
+    sx0, sy0 = scx - w_px / 2.0, scy - h_px / 2.0
+    elems.append(f'<rect x="{sx0:.1f}" y="{sy0:.1f}" width="{w_px:.1f}" height="{h_px:.1f}" fill="none" stroke="{out_c}" stroke-width="2.0"/>')
+    for sx in (-0.28, 0.28):
+        elems.append(f'<circle cx="{scx + sx * w_px:.1f}" cy="{sy0 + h_px * 0.38:.1f}" r="{max(3.5, p["side_hole_d"] * scale / 2):.1f}" fill="none" stroke="{out_c}" stroke-width="1.4"/>')
+    elems.append(f'<line x1="{scx:.1f}" y1="{sy0 - 10:.1f}" x2="{scx:.1f}" y2="{sy0 + h_px + 10:.1f}" stroke="{ctr_c}" stroke-width="0.8" stroke-dasharray="10,3,2,3"/>')
+    elems.append(_obb_text_stamp("section_tag", scx, sy0 - 32.0, "SECTION B-B", out_c, bg_c, collector, font_size=10.8, view="side"))
+
+    side_txt = f"2xØ{p['side_hole_d']:.1f}"
+    b_side = dims["D08"].balloon_id if "D08" in dims else None
+    elems.append(_obb_dim_h(scx - 0.28 * w_px, scx + 0.28 * w_px, sy0 + h_px + 20.0, sy0 + h_px, side_txt, dim_c, bg_c, collector, balloon_id=b_side, view="side", text_above=False))
+    elems.append(_obb_datum_symbol(sx0 + w_px, scy, "A", out_c, bg_c, collector, orientation="right", view="side"))
+    elems.append(_obb_roughness_symbol(sx0 - 26.0, scy, "Ra 1.6", out_c, bg_c, collector, angle_deg=-90.0, view="side"))
+    return "".join(elems)
+
+
+def render_drawing_svg_with_obb(
+    spec: PartSpec,
+    visible_dimensions: list[DimensionCallout],
+    visible_notes: list[str],
+    palette: dict[str, str],
+    *,
+    language: str = "zh",
+    include_revisions: bool = False,
+    seed: int = 0,
+) -> tuple[str, list[Obb9Annotation]]:
+    """Render a standards-compliant 2D engineering drawing SVG together with exact 9-class OBB vector truth.
+
+    Does NOT alter `render_drawing_svg(...)`, preserving 100% backward compatibility on existing benchmarks.
+    """
+    W_SVG, H_SVG = 1040, 680
+    rev = spec.revision
+    boxes = _obb_view_boxes(rev.projection)
+    dim_map = {d.dim_id: d for d in visible_dimensions}
+    collector: list[Obb9Annotation] = []
+
+    if spec.part_family == "mounting_plate":
+        views_svg = _render_plate_views_obb(spec, dim_map, boxes, palette, collector)
+    elif spec.part_family == "bossed_flange":
+        views_svg = _render_flange_views_obb(spec, dim_map, boxes, palette, collector)
+    else:
+        views_svg = _render_bracket_views_obb(spec, dim_map, boxes, palette, collector)
+
+    notes_y0 = 64 if rev.projection == "third_angle" else 385
+    notes_header = "技术要求 / GENERAL NOTES:" if language == "zh" else "GENERAL NOTES:"
+    note_lines = [
+        f'<text x="580" y="{notes_y0}" font-size="11" font-weight="700" fill="{palette["outline_color"]}">{_esc(notes_header)}</text>'
+    ]
+    for i, note in enumerate(visible_notes, start=1):
+        note_lines.append(
+            f'<text x="580" y="{notes_y0 + 18 + (i - 1) * 16}" font-size="10" fill="{palette["outline_color"]}">{i}. {_esc(note)}</text>'
+        )
+
+    revision_svg = ""
+    if include_revisions:
+        rng = random.Random(f"{spec.part_id}::{rev.revision}::{seed}")
+        primary_nom = visible_dimensions[0].nominal if visible_dimensions else 80.0
+        old_s = f"{primary_nom:.1f}"
+        delta = rng.choice([-1.5, -0.5, 0.5, 1.5, 2.0])
+        new_s = f"{max(2.0, primary_nom + delta):.1f}"
+        revision_svg = _obb_handwritten_revision(484.0, 612.0, old_s, new_s, rng, palette["bg"], collector)
+
+    proj_lbl = (
+        ("第一角投影 (1st Angle)" if rev.projection == "first_angle" else "第三角投影 (3rd Angle)")
+        if language == "zh"
+        else ("1ST ANGLE PROJ" if rev.projection == "first_angle" else "3RD ANGLE PROJ")
+    )
+    std_lbl = f"{rev.standard.upper()} | {rev.general_tol_standard.upper()} | UNIT: {rev.unit}"
+    title_block = (
+        f'<g class="title-block">'
+        f'<rect x="570" y="530" width="450" height="130" fill="#FFFFFF" stroke="{palette["outline_color"]}" stroke-width="1.8"/>'
+        f'<line x1="570" y1="564" x2="1020" y2="564" stroke="{palette["outline_color"]}" stroke-width="1.0"/>'
+        f'<line x1="570" y1="598" x2="1020" y2="598" stroke="{palette["outline_color"]}" stroke-width="1.0"/>'
+        f'<line x1="570" y1="630" x2="1020" y2="630" stroke="{palette["outline_color"]}" stroke-width="1.0"/>'
+        f'<line x1="795" y1="564" x2="795" y2="660" stroke="{palette["outline_color"]}" stroke-width="1.0"/>'
+        f'<text x="582" y="552" font-size="13" font-weight="700" fill="{palette["outline_color"]}">PART: {_esc(spec.part_id)} ({_esc(spec.part_family)})</text>'
+        f'<text x="1008" y="552" text-anchor="end" font-size="12" font-weight="700" fill="{palette["dim_color"]}">{_esc(rev.revision)}</text>'
+        f'<text x="582" y="585" font-size="10.5" fill="{palette["outline_color"]}">MAT: {_esc(rev.material)}</text>'
+        f'<text x="807" y="585" font-size="10.5" fill="{palette["outline_color"]}">{_esc(proj_lbl)}</text>'
+        f'<text x="582" y="618" font-size="10" fill="{palette["outline_color"]}">STD: {_esc(std_lbl)}</text>'
+        f'<text x="807" y="618" font-size="10" fill="{palette["outline_color"]}">SCALE 1:1 · SYNTHETIC</text>'
+        f'<text x="582" y="649" font-size="9.5" fill="#6B7280">DatumEnv Synthetic Drawing — Evaluation &amp; Training Only</text>'
+        f"</g>"
+    )
+
+    svg_doc = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W_SVG}" height="{H_SVG}" viewBox="0 0 {W_SVG} {H_SVG}" '
+        f'style="font-family:{_esc(palette["font_family"])};background:{_esc(palette["bg"])}">'
+        f"<defs>"
+        f'<pattern id="hatch45" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">'
+        f'<line x1="0" y1="0" x2="0" y2="8" stroke="{palette["hatch_color"]}" stroke-width="1.0"/>'
+        f"</pattern>"
+        f"</defs>"
+        f'<rect x="14" y="14" width="{W_SVG - 28}" height="{H_SVG - 28}" fill="none" stroke="{palette["outline_color"]}" stroke-width="2.2"/>'
+        f'<rect x="20" y="20" width="{W_SVG - 40}" height="{H_SVG - 40}" fill="none" stroke="{palette["outline_color"]}" stroke-width="0.9"/>'
+        f"{views_svg}"
+        f'{"".join(note_lines)}'
+        f"{revision_svg}"
+        f"{title_block}"
+        f"</svg>"
+    )
+    return svg_doc, collector

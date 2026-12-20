@@ -73,10 +73,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_report = sub.add_parser("report", help="Enforce publish gate and write report.json")
     p_report.add_argument("batch", type=Path, help="Batch directory")
 
-    p_export = sub.add_parser("export-synth", help="Export audited synthetic dataset (VLM SFT, structured, RLVR)")
+    p_export = sub.add_parser("export-synth", help="Export audited synthetic dataset (VLM SFT, structured, RLVR, OBB9)")
     p_export.add_argument("batch", type=Path, help="Batch directory")
     p_export.add_argument("--out", type=Path, required=True, help="Synthetic export output directory")
     p_export.add_argument("--png", action="store_true", help="Also rasterize high-DPI PNG drawings")
+    p_export.add_argument("--export-obb9", action="store_true", help="Also export pixel-exact 9-class OBB PNGs, YOLO-OBB labels, and obb9_manifest.json")
+    p_export.add_argument("--no-handwritten-revisions", action="store_true", help="Omit handwritten revision redline overlays during --export-obb9")
     p_export.add_argument("--scan-noise", type=str, default="none", choices=["none", "low", "medium", "high"])
     p_export.add_argument("--skip-audit-marker", action="store_true")
 
@@ -213,8 +215,14 @@ def main(argv: list[str] | None = None) -> int:
             render_png=args.png,
             scan_noise=args.scan_noise,
             require_audit_marker=not args.skip_audit_marker,
+            export_obb9=args.export_obb9,
+            include_handwritten_revisions=not args.no_handwritten_revisions,
         )
-        print(f"[datumenv] export-synth: {res['n_samples']} samples ({res['n_pngs']} PNGs) -> {args.out}")
+        obb_note = ""
+        if args.export_obb9 and (args.out / "obb9_manifest.json").is_file():
+            obb_meta = json.loads((args.out / "obb9_manifest.json").read_text(encoding="utf-8"))
+            obb_note = f" + {obb_meta['n_images']} OBB9 PNGs"
+        print(f"[datumenv] export-synth: {res['n_samples']} samples ({res['n_pngs']} PNGs{obb_note}) -> {args.out}")
         return 0
 
     if args.command == "export-adapters":

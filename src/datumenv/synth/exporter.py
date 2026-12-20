@@ -1,22 +1,36 @@
 """Dual-flywheel synthetic data exporter (`datumenv export-synth`).
 
-Exports audited DatumEnv batches into three ready-to-train / commercial formats:
+Exports audited DatumEnv batches into ready-to-train / commercial formats:
 1. `vlm_sft.jsonl`: Multimodal VLM SFT records aligned with MechVQA taxonomy
    (`Recognition` / `Reasoning` / `Judging`), referencing clean SVG + optional PNG drawings.
 2. `structured_full.jsonl`: Full aligned engineering truth (`facts + ControlledRevision + DFM + PartIR + ProcessCard`).
 3. `rlvr_tasks.jsonl`: Verifiable RL task tuples (`solver_payload + verifier_ref + gold`) ready for OpenEnv/veRL.
+4. Optional `--export-obb9` (`datumenv.obb9_export.v1`): Pixel-exact 9-class rotated bounding box
+   (`obb9`) PNG drawings (`images/*.png`), normalized YOLO-OBB labels (`obb9_labels/*.txt`),
+   `obb9_annotations.jsonl`, and `obb9_manifest.json`.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
+import random
+import re
 from typing import Any
 
 from datumenv.app.pipeline import AUDIT_MARKER_NAME, _load_raw_cases
 from datumenv.contracts.pack import PackRegistry
-from datumenv.worlds.engineering.rasterizer import rasterize_drawing_png
+from datumenv.worlds.engineering.artifacts import load_drawing_styles
+from datumenv.worlds.engineering.families import FAMILIES
+from datumenv.worlds.engineering.obb9 import OBB9_CLASSES
+from datumenv.worlds.engineering.rasterizer import (
+    rasterize_drawing_png,
+    rasterize_drawing_png_with_obb,
+)
+from datumenv.worlds.engineering.spec import DimensionCallout, PartSpec
+from datumenv.worlds.engineering.svg_drawing import render_drawing_svg_with_obb
 from datumenv_core import CANARY_STRING, stamp_canary
-from datumenv_kernel import split_instance
+from datumenv_kernel import RawWorld, split_instance
 
 
 def _prompt_for_pack(pack_name: str, language: str, case_id: str) -> str:
@@ -52,6 +66,137 @@ def _prompt_for_pack(pack_name: str, language: str, case_id: str) -> str:
     )
 
 
+def _reconstruct_part_spec_for_obb(
+    raw: RawWorld,
+    svg_key: str,
+) -> tuple[PartSpec, list[DimensionCallout], list[str], dict[str, str]]:
+    """Reconstruct typed `PartSpec`, visible dimensions, notes, and style palette for OBB9 rendering."""
+    family = str(raw.facts.get("part_family", "mounting_plate"))
+    builder = FAMILIES[family]
+    part_id = str(raw.facts.get("part_id", f"PART-{raw.case_id}"))
+    material = str(raw.facts.get("material", "6061-T6"))
+    standard = str(raw.facts.get("standard", "gb_t"))
+    general_tol = str(raw.facts.get("general_tol_standard", "gb_t_1804_m"))
+    projection = str(raw.facts.get("projection", "first_angle"))
+    unit = str(raw.facts.get("unit", "mm"))
+    rev_label = (
+        "Rev A"
+        if svg_key == "drawing_rev_a_svg"
+        else ("Rev B" if svg_key == "drawing_rev_b_svg" else str(raw.facts.get("revision", "Rev A")))
+    )
+
+    if svg_key == "drawing_rev_a_svg":
+        raw_dims = raw.observations.get("dimensions_rev_a") or []
+    elif svg_key == "drawing_rev_b_svg":
+        raw_dims = raw.observations.get("dimensions_rev_b") or []
+    else:
+        raw_dims = raw.observations.get("dimensions") or []
+    vis_dims = [DimensionCallout(**d) for d in raw_dims]
+
+    overrides: dict[str, Any] = {}
+    part_ir = raw.gold.get("part_ir") if isinstance(raw.gold, dict) else None
+    if isinstance(part_ir, dict) and svg_key == "drawing_svg":
+        expr = part_ir.get("expressions") or {}
+        if family == "mounting_plate":
+            for k_ir, k_ov in (
+                ("B01_L", "length"),
+                ("B02_W", "width"),
+                ("B03_T", "thickness"),
+                ("B04_PX", "pitch_x"),
+                ("B05_PY", "pitch_y"),
+                ("B06_HD", "hole_d"),
+                ("B06_CBD", "cbore_d"),
+                ("B06_CBH", "cbore_depth"),
+                ("B07_SW", "slot_w"),
+                ("B07_SL", "slot_l"),
+            ):
+                if k_ir in expr:
+                    overrides[k_ov] = float(expr[k_ir])
+        elif family == "bossed_flange":
+            for k_ir, k_ov in (
+                ("B01_BASE_D", "base_d"),
+                ("B02_BASE_H", "base_h"),
+                ("B03_TOTAL_H", "total_h"),
+                ("B04_BOSS_D", "boss_d"),
+                ("B05_BORE_D", "bore_d"),
+                ("B06_PCD", "pcd"),
+                ("B07_N_BOLTS", "n_bolts"),
+                ("B07_BOLT_D", "bolt_d"),
+            ):
+                if k_ir in expr:
+                    overrides[k_ov] = int(expr[k_ir]) if k_ov == "n_bolts" else float(expr[k_ir])
+        else:
+            for k_ir, k_ov in (
+                ("B01_BL", "base_l"),
+                ("B02_BW", "base_w"),
+                ("B03_UH", "upright_h"),
+                ("B04_WT", "wall_t"),
+                ("B05_RT", "rib_t"),
+                ("B06_FR", "fillet_r"),
+                ("B07_BHD", "base_hole_d"),
+                ("B08_SHD", "side_hole_d"),
+            ):
+                if k_ir in expr:
+                    overrides[k_ov] = float(expr[k_ir])
+    else:
+        for d in vis_dims:
+            if d.is_reference:
+                continue
+            if d.label in (
+                "length",
+                "width",
+                "thickness",
+                "pitch_x",
+                "pitch_y",
+                "slot_w",
+                "base_d",
+                "base_h",
+                "total_h",
+                "boss_d",
+                "bore_d",
+                "pcd",
+                "base_l",
+                "base_w",
+                "upright_h",
+                "wall_t",
+                "rib_t",
+                "fillet_r",
+            ):
+                overrides[d.label] = float(d.nominal)
+            elif d.label == "hole_cbore":
+                overrides["hole_d"] = float(d.nominal)
+            elif d.label == "bolt_holes":
+                overrides["bolt_d"] = float(d.nominal)
+                m = re.match(r"^\s*(\d+)\s*[×xX]", d.display_text)
+                if m:
+                    overrides["n_bolts"] = int(m.group(1))
+            elif d.label == "base_holes":
+                overrides["base_hole_d"] = float(d.nominal)
+            elif d.label == "side_holes":
+                overrides["side_hole_d"] = float(d.nominal)
+
+    mating = raw.observations.get("mating_requirements")
+    if isinstance(mating, dict) and "bore_fit" in mating:
+        overrides["bore_fit"] = str(mating["bore_fit"])
+
+    spec = builder(
+        random.Random(0),
+        part_id=part_id,
+        revision=rev_label,
+        material=material,
+        standard=standard,  # type: ignore[arg-type]
+        general_tol_standard=general_tol,  # type: ignore[arg-type]
+        projection=projection,  # type: ignore[arg-type]
+        unit=unit,  # type: ignore[arg-type]
+        overrides=overrides,
+    )
+    notes = [str(n) for n in (raw.observations.get("notes") or [])]
+    styles = load_drawing_styles()["styles"]
+    style_name = str(raw.observations.get("style_name") or "nx_classic")
+    palette = dict(styles.get(style_name) or next(iter(styles.values())))
+    return spec, vis_dims, notes, palette
+
+
 def export_synthetic_dataset(
     batch_dir: Path,
     out_dir: Path,
@@ -60,8 +205,10 @@ def export_synthetic_dataset(
     scan_noise: str = "none",
     require_audit_marker: bool = True,
     packs: PackRegistry | None = None,
+    export_obb9: bool = False,
+    include_handwritten_revisions: bool = True,
 ) -> dict[str, Any]:
-    """Export audited synthetic batch to VLM SFT, structured engineering, and RLVR formats."""
+    """Export audited synthetic batch to VLM SFT, structured engineering, RLVR, and optional OBB9 formats."""
     batch_dir = Path(batch_dir)
     if require_audit_marker and not (batch_dir / AUDIT_MARKER_NAME).is_file():
         raise RuntimeError(
@@ -77,9 +224,17 @@ def export_synthetic_dataset(
     drawings_dir = out_dir / "drawings"
     drawings_dir.mkdir(parents=True, exist_ok=True)
 
+    obb_images_dir = out_dir / "images"
+    obb_labels_dir = out_dir / "obb9_labels"
+    if export_obb9:
+        obb_images_dir.mkdir(parents=True, exist_ok=True)
+        obb_labels_dir.mkdir(parents=True, exist_ok=True)
+
     vlm_rows: list[dict[str, Any]] = []
     structured_rows: list[dict[str, Any]] = []
     rlvr_rows: list[dict[str, Any]] = []
+    obb_rows: list[dict[str, Any]] = []
+    obb_class_counts: dict[str, int] = {cls_name: 0 for cls_name in OBB9_CLASSES}
     png_count = 0
 
     for idx, raw in enumerate(raws):
@@ -87,7 +242,7 @@ def export_synthetic_dataset(
         image_paths: list[str] = []
 
         # Write SVG assets (and optional PNG with scan degradation)
-        for key in ("drawing_svg", "drawing_rev_a_svg", "drawing_rev_b_svg"):
+        for key_idx, key in enumerate(("drawing_svg", "drawing_rev_a_svg", "drawing_rev_b_svg")):
             svg_text = sp.observations.get(key)
             if not svg_text:
                 continue
@@ -106,6 +261,65 @@ def export_synthetic_dataset(
                 png_count += 1
             else:
                 image_paths.append(str(svg_path.relative_to(out_dir)))
+
+            if export_obb9:
+                spec_obb, vis_dims_obb, notes_obb, pal_obb = _reconstruct_part_spec_for_obb(raw, key)
+                use_handwritten = bool(include_handwritten_revisions) and (key != "drawing_rev_a_svg")
+                obb_seed = idx * 10 + key_idx + 2000
+                obb_svg, svg_anns = render_drawing_svg_with_obb(
+                    spec_obb,
+                    vis_dims_obb,
+                    notes_obb,
+                    pal_obb,
+                    language=raw.language,
+                    include_revisions=use_handwritten,
+                    seed=obb_seed,
+                )
+                obb_png_path = obb_images_dir / f"{stem}.png"
+                png_bytes, iw, ih, projected_boxes = rasterize_drawing_png_with_obb(
+                    obb_svg,
+                    svg_anns,
+                    output_path=obb_png_path,
+                    scan_noise=scan_noise,
+                    seed=obb_seed,
+                )
+                yolo_lines = [b["yolo_obb"] for b in projected_boxes]
+                label_path = obb_labels_dir / f"{stem}.txt"
+                label_path.write_text("\n".join(yolo_lines) + ("\n" if yolo_lines else ""), encoding="ascii")
+
+                clean_boxes: list[dict[str, Any]] = []
+                for b in projected_boxes:
+                    obb_class_counts[b["class_name"]] += 1
+                    clean_boxes.append(
+                        {
+                            "class_id": b["class_id"],
+                            "class_name": b["class_name"],
+                            "corners_px": b["corners_px"],
+                            "corners_norm": b["corners_norm"],
+                            "rbox": b["rbox"],
+                            "text": b["text"],
+                            "view": b["view"],
+                        }
+                    )
+                obb_rows.append(
+                    stamp_canary(
+                        {
+                            "case_id": raw.case_id,
+                            "family": raw.facts.get("part_family"),
+                            "part_id": spec_obb.part_id,
+                            "revision": spec_obb.revision.revision,
+                            "standard": spec_obb.revision.standard,
+                            "projection": spec_obb.revision.projection,
+                            "language": raw.language,
+                            "image_path": obb_png_path.relative_to(out_dir).as_posix(),
+                            "label_path": label_path.relative_to(out_dir).as_posix(),
+                            "image_sha256": hashlib.sha256(png_bytes).hexdigest(),
+                            "width": iw,
+                            "height": ih,
+                            "boxes": clean_boxes,
+                        }
+                    )
+                )
 
         prompt_text = _prompt_for_pack(raw.pack_name, raw.language, raw.case_id)
         gold_answer_json = json.dumps(
@@ -199,4 +413,35 @@ def export_synthetic_dataset(
         }
     )
     (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if export_obb9:
+        ann_path = out_dir / "obb9_annotations.jsonl"
+        with ann_path.open("w", encoding="utf-8") as fh:
+            for r in obb_rows:
+                fh.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
+        structured_sha = hashlib.sha256((out_dir / "structured_full.jsonl").read_bytes()).hexdigest()
+        annotations_sha = hashlib.sha256(ann_path.read_bytes()).hexdigest()
+        obb_manifest = stamp_canary(
+            {
+                "schema": "datumenv.obb9_export.v1",
+                "pack": meta["pack"],
+                "seed_sha256": meta["seed_sha256"],
+                "world_sha16": meta["world_sha16"],
+                "license": "CC-BY-4.0",
+                "classes": list(OBB9_CLASSES),
+                "class_counts": obb_class_counts,
+                "n_images": len(obb_rows),
+                "n_cases": len(raws),
+                "include_handwritten_revisions": bool(include_handwritten_revisions),
+                "scan_noise": scan_noise,
+                "structured_sha256": structured_sha,
+                "annotations_sha256": annotations_sha,
+                "canary": CANARY_STRING,
+            }
+        )
+        (out_dir / "obb9_manifest.json").write_text(
+            json.dumps(obb_manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
     return manifest
