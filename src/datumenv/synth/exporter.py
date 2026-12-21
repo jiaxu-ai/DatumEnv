@@ -24,6 +24,7 @@ from datumenv.worlds.engineering.artifacts import load_drawing_styles
 from datumenv.worlds.engineering.families import FAMILIES
 from datumenv.worlds.engineering.obb9 import OBB9_CLASSES
 from datumenv.worlds.engineering.rasterizer import (
+    CAPTURE_PRESETS,
     rasterize_drawing_png,
     rasterize_drawing_png_with_obb,
 )
@@ -197,12 +198,23 @@ def _reconstruct_part_spec_for_obb(
     return spec, vis_dims, notes, palette
 
 
+def _select_capture_preset(capture_preset: str, image_index: int) -> str:
+    if capture_preset == "mixed":
+        # Deterministic 20% clean / 40% office_scan / 40% shop_floor_photo stratification
+        schedule = ("clean", "office_scan", "shop_floor_photo", "office_scan", "shop_floor_photo")
+        return schedule[image_index % len(schedule)]
+    if capture_preset not in CAPTURE_PRESETS:
+        raise ValueError(f"Unknown capture_preset {capture_preset!r}; expected one of {(*CAPTURE_PRESETS, 'mixed')}")
+    return capture_preset
+
+
 def export_synthetic_dataset(
     batch_dir: Path,
     out_dir: Path,
     *,
     render_png: bool = False,
     scan_noise: str = "none",
+    capture_preset: str = "clean",
     require_audit_marker: bool = True,
     packs: PackRegistry | None = None,
     export_obb9: bool = False,
@@ -235,7 +247,9 @@ def export_synthetic_dataset(
     rlvr_rows: list[dict[str, Any]] = []
     obb_rows: list[dict[str, Any]] = []
     obb_class_counts: dict[str, int] = {cls_name: 0 for cls_name in OBB9_CLASSES}
+    capture_preset_counts: dict[str, int] = {preset: 0 for preset in CAPTURE_PRESETS}
     png_count = 0
+    obb_img_idx = 0
 
     for idx, raw in enumerate(raws):
         sp, vp = split_instance(raw)
@@ -251,10 +265,12 @@ def export_synthetic_dataset(
             svg_path.write_text(str(svg_text), encoding="utf-8")
             if render_png:
                 png_path = drawings_dir / f"{stem}.png"
+                active_doc_preset = _select_capture_preset(capture_preset, idx * 3 + key_idx)
                 rasterize_drawing_png(
                     str(svg_text),
                     output_path=png_path,
                     scan_noise=scan_noise,
+                    capture_preset=active_doc_preset,
                     seed=idx + 1000,
                 )
                 image_paths.append(str(png_path.relative_to(out_dir)))
@@ -276,11 +292,15 @@ def export_synthetic_dataset(
                     seed=obb_seed,
                 )
                 obb_png_path = obb_images_dir / f"{stem}.png"
+                active_obb_preset = _select_capture_preset(capture_preset, obb_img_idx)
+                obb_img_idx += 1
+                capture_preset_counts[active_obb_preset] += 1
                 png_bytes, iw, ih, projected_boxes = rasterize_drawing_png_with_obb(
                     obb_svg,
                     svg_anns,
                     output_path=obb_png_path,
                     scan_noise=scan_noise,
+                    capture_preset=active_obb_preset,
                     seed=obb_seed,
                 )
                 yolo_lines = [b["yolo_obb"] for b in projected_boxes]
@@ -311,6 +331,7 @@ def export_synthetic_dataset(
                             "standard": spec_obb.revision.standard,
                             "projection": spec_obb.revision.projection,
                             "language": raw.language,
+                            "capture_preset": active_obb_preset,
                             "image_path": obb_png_path.relative_to(out_dir).as_posix(),
                             "label_path": label_path.relative_to(out_dir).as_posix(),
                             "image_sha256": hashlib.sha256(png_bytes).hexdigest(),
@@ -434,6 +455,8 @@ def export_synthetic_dataset(
                 "n_cases": len(raws),
                 "include_handwritten_revisions": bool(include_handwritten_revisions),
                 "scan_noise": scan_noise,
+                "capture_preset": capture_preset,
+                "capture_preset_counts": capture_preset_counts,
                 "structured_sha256": structured_sha,
                 "annotations_sha256": annotations_sha,
                 "canary": CANARY_STRING,

@@ -16,8 +16,24 @@ from datumenv.contracts.pack import PackRegistry
 from datumenv.synth.exporter import export_synthetic_dataset
 from datumenv.worlds.engineering.artifacts import load_drawing_styles
 from datumenv.worlds.engineering.families import FAMILIES
-from datumenv.worlds.engineering.obb9 import OBB9_CLASSES
-from datumenv.worlds.engineering.rasterizer import rasterize_drawing_png_with_obb
+from datumenv.worlds.engineering.obb9 import (
+    Homography3x3,
+    OBB9_CLASSES,
+    Obb9Annotation,
+    apply_homography_pt,
+    homography_matmul,
+    invert_homography,
+    obb_corners,
+    obb_corners_raw,
+    polygon_iou_convex,
+    project_obb_annotations_to_png,
+    transform_obb_through_homography,
+)
+from datumenv.worlds.engineering.rasterizer import (
+    CAPTURE_PRESETS,
+    build_capture_homography,
+    rasterize_drawing_png_with_obb,
+)
 from datumenv.worlds.engineering.svg_drawing import (
     render_drawing_svg,
     render_drawing_svg_with_obb,
@@ -260,6 +276,9 @@ def test_cli_export_synth_obb9_multi_family_end_to_end(tmp_path: Path) -> None:
             coords = [float(v) for v in parts[1:]]
             assert all(0.0 < v < 1.0 for v in coords)
             assert _count_ink_pixels_in_obb(gray, box["corners_px"]) >= 10
+        for idx_a, box_a in enumerate(row["boxes"]):
+            for box_b in row["boxes"][idx_a + 1 :]:
+                assert polygon_iou_convex(box_a["corners_px"], box_b["corners_px"]) == 0.0
 
     assert families_seen == {"mounting_plate", "bossed_flange", "ribbed_bracket"}
 
@@ -297,4 +316,195 @@ def test_a2_dual_revision_and_no_handwritten_flag(tmp_path: Path) -> None:
     assert m_clean["class_counts"]["handwritten_revision"] == 0
     for cls_name in OBB9_CLASSES[:8]:
         assert m_clean["class_counts"][cls_name] > 0
+
+
+def test_homography_obb_corner_invariance_subpixel_and_bounds_clamping() -> None:
+    """Verify affine/perspective homography OBB corner projection accuracy (< 1e-3 px) and canonical rbox parity."""
+    iw, ih = 1560, 1020
+
+    # 1. Exact similarity homography (scale + rotation + translation): warped corners are an exact rectangle
+    theta = math.radians(17.35)
+    s = 0.94
+    c, sn = math.cos(theta) * s, math.sin(theta) * s
+    cx0, cy0 = iw / 2.0, ih / 2.0
+    h_sim: Homography3x3 = (
+        (c, -sn, cx0 - c * cx0 + sn * cy0 + 11.25),
+        (sn, c, cy0 - sn * cx0 - c * cy0 - 6.75),
+        (0.0, 0.0, 1.0),
+    )
+    h_inv = invert_homography(h_sim)
+    ident = homography_matmul(h_sim, h_inv)
+    for r in range(3):
+        for col in range(3):
+            target = 1.0 if r == col else 0.0
+            assert abs(ident[r][col] - target) < 1e-11
+
+    sample_anns = [
+        Obb9Annotation.create("dimension", 320.0, 210.0, 68.0, 16.0, 0.0, text="80.0 +-0.05"),
+        Obb9Annotation.create("dimension", 180.0, 420.0, 62.0, 15.0, -90.0, text="60.0"),
+        Obb9Annotation.create("arrowhead", 410.0, 315.0, 10.8, 6.6, -132.5, text=""),
+        Obb9Annotation.create("handwritten_revision", 495.0, 610.0, 92.0, 27.0, -5.8, text="81.5 +0.05/-0.02"),
+    ]
+    projected_sim = project_obb_annotations_to_png(
+        sample_anns,
+        svg_width=1040.0,
+        svg_height=680.0,
+        png_width=iw,
+        png_height=ih,
+        homography=h_sim,
+    )
+    scale_svg = 1.5
+    for ann, box in zip(sample_anns, projected_sim, strict=True):
+        expected_pts = [
+            apply_homography_pt(h_sim, vx * scale_svg, vy * scale_svg)
+            for vx, vy in obb_corners_raw(ann.cx, ann.cy, ann.w, ann.h, ann.angle_deg)
+        ]
+        for (px, py), (ex, ey) in zip(box["corners_px"], expected_pts, strict=True):
+            err = math.hypot(px - ex, py - ey)
+            assert err < 1e-3, f"Corner projection error {err} >= 1e-3 px for {ann}"
+        assert polygon_iou_convex(box["corners_px"], expected_pts) > 0.99999
+
+        rb = box["rbox"]
+        reconstructed = obb_corners(rb["cx"], rb["cy"], rb["w"], rb["h"], math.degrees(rb["angle_rad"]))
+        for (px, py), (rx, ry) in zip(box["corners_px"], reconstructed, strict=True):
+            assert math.hypot(px - rx, py - ry) < 1e-3
+
+    # 2. Perspective homography (`shop_floor_photo`): verify exact quad projection (< 1e-3 px) and min-area OBB fit
+    h_persp = build_capture_homography(iw, ih, capture_preset="shop_floor_photo", seed=20261221)
+    projected_persp = project_obb_annotations_to_png(
+        sample_anns,
+        svg_width=1040.0,
+        svg_height=680.0,
+        png_width=iw,
+        png_height=ih,
+        homography=h_persp,
+    )
+    for ann, box in zip(sample_anns, projected_persp, strict=True):
+        expected_quad = [
+            apply_homography_pt(h_persp, vx * scale_svg, vy * scale_svg)
+            for vx, vy in obb_corners_raw(ann.cx, ann.cy, ann.w, ann.h, ann.angle_deg)
+        ]
+        for (wx, wy), (ex, ey) in zip(box["warped_quad_px"], expected_quad, strict=True):
+            assert math.hypot(wx - ex, wy - ey) < 1e-3
+        assert polygon_iou_convex(box["corners_px"], expected_quad) > 0.97
+        rb = box["rbox"]
+        reconstructed = obb_corners(rb["cx"], rb["cy"], rb["w"], rb["h"], math.degrees(rb["angle_rad"]))
+        for (px, py), (rx, ry) in zip(box["corners_px"], reconstructed, strict=True):
+            assert math.hypot(px - rx, py - ry) < 1e-3
+
+    # 3. Extreme shift clamping keeps all 4 OBB corners strictly inside image bounds
+    h_shift: Homography3x3 = ((1.0, 0.0, -350.0), (0.0, 1.0, -240.0), (0.0, 0.0, 1.0))
+    clamped_box = transform_obb_through_homography(
+        [[10.0, 10.0], [90.0, 10.0], [90.0, 40.0], [10.0, 40.0]],
+        h_shift,
+        png_width=iw,
+        png_height=ih,
+        clamp_bounds=True,
+    )
+    assert clamped_box["clamped"] is True
+    for px, py in clamped_box["corners_px"]:
+        assert 0.0 < px < iw and 0.0 < py < ih
+
+
+def test_shop_floor_capture_presets_determinism_and_hard_case_callouts(tmp_path: Path) -> None:
+    """Verify capture presets (`clean`, `office_scan`, `shop_floor_photo`, `mixed`), hard cases, and seed determinism."""
+    palette = dict(load_drawing_styles()["styles"]["nx_classic"])
+    for idx, (fam, builder) in enumerate(FAMILIES.items()):
+        spec = builder(random.Random(700 + idx), part_id=f"SYN-HC-{idx}", standard="gb_t", projection="first_angle")
+        svg_doc, anns = render_drawing_svg_with_obb(
+            spec,
+            spec.dimensions,
+            ["Break all sharp edges 0.2 max"],
+            palette,
+            language="zh",
+            include_revisions=True,
+            seed=90 + idx,
+        )
+
+        # Hard-case verification:
+        # 1) Both alphabetic (G-G) and numeric (15-15) section_tag pairs
+        sec_texts = {a.text for a in anns if a.class_name == "section_tag"}
+        assert any("G-G" in t for t in sec_texts), f"Missing alphabetic G-G section_tag on {fam}: {sec_texts}"
+        assert any("15-15" in t for t in sec_texts), f"Missing numeric 15-15 section_tag on {fam}: {sec_texts}"
+
+        # 2) Multi-leader dogleg折线 `<polyline>` + non-axis-aligned fan-out arrowheads
+        assert 'class="obb-dimension-crossed"' in svg_doc
+        assert "<polyline" in svg_doc
+        tilted_arrows = [
+            a for a in anns if a.class_name == "arrowhead" and (abs(a.angle_deg) % 90.0) > 5.0
+        ]
+        assert len(tilted_arrows) >= 3, f"Expected multi-leader tilted fan-out arrowheads on {fam}"
+
+        # 3) Crossed-out printed nominal adjacent to handwritten_revision delta/tolerance
+        rev_ann = next(a for a in anns if a.class_name == "handwritten_revision")
+        assert any(tok in rev_ann.text for tok in ("+0.05/-0.02", "+-0.03", "H7"))
+        adj_dims = [
+            a for a in anns if a.class_name == "dimension" and math.hypot(a.cx - rev_ann.cx, a.cy - rev_ann.cy) < 120.0
+        ]
+        assert len(adj_dims) >= 1
+
+        # 4) Stacked GD&T + Datum + Roughness cluster within compact 55-unit radius
+        gdt_anns = [a for a in anns if a.class_name == "gdt"]
+        datum_anns = [a for a in anns if a.class_name == "datum"]
+        rough_anns = [a for a in anns if a.class_name == "roughness"]
+        assert any(
+            any(math.hypot(g.cx - d.cx, g.cy - d.cy) < 48.0 for d in datum_anns)
+            and any(math.hypot(g.cx - r.cx, g.cy - r.cy) < 48.0 for r in rough_anns)
+            for g in gdt_anns
+        ), f"Expected stacked gdt+datum+roughness cluster on {fam}"
+
+        # 5) Rasterize across all physical capture presets and verify ink inside warped OBBs + seed determinism
+        import io
+
+        preset_hashes: dict[str, str] = {}
+        for preset in CAPTURE_PRESETS:
+            b1, iw, ih, boxes1 = rasterize_drawing_png_with_obb(
+                svg_doc,
+                anns,
+                capture_preset=preset,
+                seed=1234 + idx,
+            )
+            b2, _, _, boxes2 = rasterize_drawing_png_with_obb(
+                svg_doc,
+                anns,
+                capture_preset=preset,
+                seed=1234 + idx,
+            )
+            assert b1 == b2 and boxes1 == boxes2, f"Non-deterministic output for preset={preset}"
+            preset_hashes[preset] = hashlib.sha256(b1).hexdigest()
+
+            gray = np.asarray(Image.open(io.BytesIO(b1)).convert("L"))
+            for box in boxes1:
+                assert box["clamped"] is False
+                assert _count_ink_pixels_in_obb(gray, box["corners_px"], threshold=195) >= 8
+
+        assert len(set(preset_hashes.values())) == len(CAPTURE_PRESETS)
+
+    # CLI mixed capture preset end-to-end check
+    batch_dir = tmp_path / "batch_mixed"
+    out_dir = tmp_path / "synth_mixed"
+    assert cli_main(["build", "--pack", "a1_precheck", "--n", "10", "--seed", "20261221", "--out", str(batch_dir)]) == 0
+    assert cli_main(["audit", "--no-gbm", str(batch_dir)]) == 0
+    assert (
+        cli_main(
+            [
+                "export-synth",
+                str(batch_dir),
+                "--out",
+                str(out_dir),
+                "--export-obb9",
+                "--capture-preset",
+                "mixed",
+            ]
+        )
+        == 0
+    )
+    manifest = json.loads((out_dir / "obb9_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["capture_preset"] == "mixed"
+    assert manifest["capture_preset_counts"] == {
+        "clean": 2,
+        "office_scan": 4,
+        "shop_floor_photo": 4,
+    }
+
 

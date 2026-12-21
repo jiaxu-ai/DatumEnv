@@ -1,12 +1,13 @@
-"""Optional `[vision]` high-DPI PNG rasterizer and realistic scan-degradation layer.
+"""Optional `[vision]` high-DPI PNG rasterizer and coordinate-exact shop-floor degradation pipeline.
 
 Uses `cairosvg` when native Cairo is present, and falls back seamlessly to a
 deterministic affine-aware Pillow technical drawing rasterizer so PNG export and
-sub-pixel OBB vector-to-PNG projection work on every developer machine with zero
+sub-pixel OBB vector-to-PNG homography projection work on every machine with zero
 system C-library failures.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 from pathlib import Path
@@ -15,10 +16,28 @@ import re
 from typing import Any
 import xml.etree.ElementTree as ET
 
-from datumenv.worlds.engineering.obb9 import Obb9Annotation, project_obb_annotations_to_png
+from datumenv.worlds.engineering.obb9 import (
+    Homography3x3,
+    IDENTITY_HOMOGRAPHY,
+    Obb9Annotation,
+    homography_matmul,
+    invert_homography,
+    project_obb_annotations_to_png,
+)
 from datumenv.worlds.engineering.spec import DimensionCallout, PartSpec
 
 Affine2D = tuple[float, float, float, float, float, float]  # (a, b, tx, c, d, ty)
+
+CAPTURE_PRESETS: tuple[str, ...] = (
+    "clean",
+    "office_scan",
+    "shop_floor_photo",
+)
+
+
+def _seed_int(tag: str, seed: int | str) -> int:
+    digest = hashlib.sha256(f"{tag}::{seed}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
 
 
 def _mat_mul(m1: Affine2D, m2: Affine2D) -> Affine2D:
@@ -266,11 +285,8 @@ def _render_svg_pillow(svg_text: str, *, scale: float, pad_px: int = 0) -> tuple
                 ax, ay = _apply_pt(mat, tx_svg, ty_svg)
                 ang_deg = math.degrees(math.atan2(mat[3], mat[0]))
 
-                # Render onto crisp RGBA glyph patch so arbitrary angles & anchors align accurately
-                # Sanitize non-Latin-1 characters only if default font cannot encode them
                 safe_txt = "".join(ch if ord(ch) <= 255 else "?" for ch in txt)
                 if "?" in safe_txt and any(ord(ch) > 0x4E00 for ch in txt):
-                    # Bilingual lines typically include ASCII portion or fallback note label
                     ascii_part = "".join(ch for ch in txt if ord(ch) <= 255).strip(" /:")
                     safe_txt = ascii_part if len(ascii_part) >= 3 else "NOTE"
                 bbox = font.getbbox(safe_txt)
@@ -280,7 +296,6 @@ def _render_svg_pillow(svg_text: str, *, scale: float, pad_px: int = 0) -> tuple
                 pdraw = ImageDraw.Draw(patch)
                 pdraw.text((2 - bbox[0], 2 - bbox[1]), safe_txt, fill=fill or "#111827", font=font)
 
-                # Local offset from SVG text anchor (tx, ty baseline) to patch center
                 text_w = bbox[2] - bbox[0]
                 text_h = bbox[3] - bbox[1]
                 if anchor == "middle":
@@ -309,8 +324,211 @@ def _render_svg_pillow(svg_text: str, *, scale: float, pad_px: int = 0) -> tuple
     return img.convert("RGB"), vw, vh
 
 
+def build_capture_homography(
+    width: int,
+    height: int,
+    *,
+    capture_preset: str = "clean",
+    seed: int = 0,
+) -> Homography3x3:
+    """Construct a deterministic forward 3x3 capture homography `H` (`src_px -> dst_px`)."""
+    if capture_preset not in CAPTURE_PRESETS:
+        raise ValueError(f"Unknown capture_preset {capture_preset!r}; expected one of {CAPTURE_PRESETS}")
+    if capture_preset == "clean":
+        return IDENTITY_HOMOGRAPHY
+
+    rng = random.Random(_seed_int(f"homography::{capture_preset}", seed))
+    cx, cy = width / 2.0, height / 2.0
+
+    if capture_preset == "office_scan":
+        theta_deg = rng.uniform(-1.35, 1.35)
+        sx = rng.uniform(0.970, 0.986)
+        sy = sx * rng.uniform(0.996, 1.004)
+        tx = rng.uniform(-3.5, 3.5)
+        ty = rng.uniform(-2.5, 2.5)
+        persp_x = rng.uniform(-1.0e-5, 1.0e-5)
+        persp_y = rng.uniform(-1.0e-5, 1.0e-5)
+    else:
+        # shop_floor_photo: handheld camera perspective + tilt while keeping full sheet inside frame
+        sign = -1.0 if rng.random() < 0.5 else 1.0
+        theta_deg = sign * rng.uniform(0.85, 3.35)
+        sx = rng.uniform(0.928, 0.954)
+        sy = sx * rng.uniform(0.985, 1.015)
+        tx = rng.uniform(-7.0, 7.0)
+        ty = rng.uniform(-5.5, 5.5)
+        persp_x = rng.uniform(-3.0e-5, 3.0e-5)
+        persp_y = rng.uniform(-3.0e-5, 3.0e-5)
+
+    rad = math.radians(theta_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+
+    t_neg: Homography3x3 = ((1.0, 0.0, -cx), (0.0, 1.0, -cy), (0.0, 0.0, 1.0))
+    s_mat: Homography3x3 = ((sx, 0.0, 0.0), (0.0, sy, 0.0), (0.0, 0.0, 1.0))
+    r_mat: Homography3x3 = ((ca, -sa, 0.0), (sa, ca, 0.0), (0.0, 0.0, 1.0))
+    p_mat: Homography3x3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (persp_x, persp_y, 1.0))
+    t_pos: Homography3x3 = ((1.0, 0.0, cx + tx), (0.0, 1.0, cy + ty), (0.0, 0.0, 1.0))
+
+    h = homography_matmul(s_mat, t_neg)
+    h = homography_matmul(r_mat, h)
+    h = homography_matmul(p_mat, h)
+    h = homography_matmul(t_pos, h)
+    return h
+
+
+def warp_image_with_homography(
+    img: Any,
+    homography: Homography3x3,
+    *,
+    fillcolor: tuple[int, int, int] = (238, 236, 231),
+) -> Any:
+    """Warp `img` through forward 3x3 `homography` using Pillow's exact inverse `PERSPECTIVE` transform."""
+    from PIL import Image
+
+    if homography == IDENTITY_HOMOGRAPHY:
+        return img
+    h_inv = invert_homography(homography)
+    coeffs = (
+        h_inv[0][0],
+        h_inv[0][1],
+        h_inv[0][2],
+        h_inv[1][0],
+        h_inv[1][1],
+        h_inv[1][2],
+        h_inv[2][0],
+        h_inv[2][1],
+    )
+    return img.transform(
+        img.size,
+        Image.Transform.PERSPECTIVE,
+        coeffs,
+        resample=Image.Resampling.BICUBIC,
+        fillcolor=fillcolor,
+    )
+
+
+def _apply_paper_crease_and_smudge(img: Any, *, seed: int) -> Any:
+    """Render deterministic paper fold creases and faint shop-floor coolant/oil smudges on the paper plane."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    iw, ih = img.size
+    rng = random.Random(_seed_int("paper-artifacts", seed))
+    base = img.convert("RGBA")
+    overlay = Image.new("RGBA", (iw, ih), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+
+    # 1-2 realistic paper fold creases (paired shadow + highlight ridge)
+    n_creases = rng.choice([1, 2])
+    for i in range(n_creases):
+        if i % 2 == 0:
+            x0 = int(iw * rng.uniform(0.28, 0.72))
+            x1 = x0 + rng.randint(-38, 38)
+            p_start, p_end = (x0, 0), (x1, ih)
+            offset = (2, 0)
+        else:
+            y0 = int(ih * rng.uniform(0.30, 0.70))
+            y1 = y0 + rng.randint(-28, 28)
+            p_start, p_end = (0, y0), (iw, y1)
+            offset = (0, 2)
+        odraw.line([p_start, p_end], fill=(125, 120, 112, 34), width=2)
+        odraw.line(
+            [(p_start[0] + offset[0], p_start[1] + offset[1]), (p_end[0] + offset[0], p_end[1] + offset[1])],
+            fill=(255, 255, 252, 46),
+            width=2,
+        )
+
+    # 2-3 soft translucent shop-floor oil/handling smudges
+    for _ in range(rng.randint(2, 3)):
+        scx = rng.randint(int(iw * 0.12), int(iw * 0.88))
+        scy = rng.randint(int(ih * 0.12), int(ih * 0.88))
+        rx = rng.randint(26, 72)
+        ry = rng.randint(20, 56)
+        alpha = rng.randint(16, 28)
+        odraw.ellipse(
+            [scx - rx, scy - ry, scx + rx, scy + ry],
+            fill=(136, 128, 114, alpha),
+        )
+
+    overlay = overlay.filter(ImageFilter.GaussianBlur(radius=3.2))
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
+def _apply_optical_and_sensor_degradation(
+    img: Any,
+    *,
+    capture_preset: str,
+    seed: int,
+) -> tuple[Any, dict[str, Any]]:
+    """Apply deterministic uneven illumination, radial vignette, sensor speckle noise, defocus blur, and JPEG round-trip."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    rng = random.Random(_seed_int(f"optics::{capture_preset}", seed))
+    np_rng = np.random.default_rng(_seed_int(f"sensor::{capture_preset}", seed))
+    arr = np.asarray(img, dtype=np.float32)
+    ih, iw = arr.shape[:2]
+
+    ys = np.linspace(-1.0, 1.0, ih, dtype=np.float32)[:, None]
+    xs = np.linspace(-1.0, 1.0, iw, dtype=np.float32)[None, :]
+
+    if capture_preset == "office_scan":
+        # Subtle linear scanner bar gradient + warm paper tint + light CIS blur + archival JPEG
+        gx = rng.uniform(-0.035, 0.035)
+        gy = rng.uniform(-0.030, 0.030)
+        illum = np.clip(0.985 + gx * xs + gy * ys, 0.92, 1.03)[..., None]
+        tint = np.array([1.0, 0.996, 0.986], dtype=np.float32)[None, None, :]
+        arr = arr * illum * tint
+        noise = np_rng.normal(0.0, 2.2, size=arr.shape).astype(np.float32)
+        arr = np.clip(arr + noise, 0.0, 255.0)
+        out = Image.fromarray(arr.astype(np.uint8), mode="RGB")
+
+        px = out.load()
+        for _ in range(420):
+            sx, sy = rng.randrange(iw), rng.randrange(ih)
+            v = rng.randint(65, 165)
+            px[sx, sy] = (v, v, v)
+
+        blur_r = round(rng.uniform(0.30, 0.48), 3)
+        out = out.filter(ImageFilter.GaussianBlur(radius=blur_r))
+        jpeg_q = rng.randint(84, 91)
+    else:
+        # shop_floor_photo: overhead workshop gradient + radial lens vignette + sensor grain + defocus + camera JPEG
+        gx = rng.uniform(-0.075, 0.075)
+        gy = rng.uniform(-0.065, 0.065)
+        spot_x = rng.uniform(-0.30, 0.30)
+        spot_y = rng.uniform(-0.25, 0.25)
+        rad_sq = (xs - spot_x) ** 2 + (ys - spot_y) ** 2
+        vignette_k = rng.uniform(0.055, 0.095)
+        illum = np.clip(0.975 + gx * xs + gy * ys - vignette_k * rad_sq, 0.84, 1.03)[..., None]
+
+        temp_shift = rng.uniform(-0.018, 0.018)
+        tint = np.array([1.0 + temp_shift, 0.995, 0.985 - temp_shift], dtype=np.float32)[None, None, :]
+        arr = arr * illum * tint
+
+        noise_sigma = rng.uniform(3.4, 5.4)
+        noise = np_rng.normal(0.0, noise_sigma, size=arr.shape).astype(np.float32)
+        arr = np.clip(arr + noise, 0.0, 255.0)
+        out = Image.fromarray(arr.astype(np.uint8), mode="RGB")
+
+        px = out.load()
+        for _ in range(950):
+            sx, sy = rng.randrange(iw), rng.randrange(ih)
+            v = rng.randint(50, 160)
+            px[sx, sy] = (v, max(0, v - 3), max(0, v - 6))
+
+        blur_r = round(rng.uniform(0.45, 0.72), 3)
+        out = out.filter(ImageFilter.GaussianBlur(radius=blur_r))
+        jpeg_q = rng.randint(68, 79)
+
+    jbuf = io.BytesIO()
+    out.save(jbuf, format="JPEG", quality=jpeg_q, subsampling=2)
+    jbuf.seek(0)
+    recompressed = Image.open(jbuf).convert("RGB")
+    recompressed.load()
+    return recompressed, {"blur_radius": blur_r, "jpeg_quality": jpeg_q}
+
+
 def _apply_scan_degradation(img: Any, *, scan_noise: str, seed: int) -> tuple[Any, float]:
-    """Apply deterministic scan rotation/blur/specks and return `(degraded_img, pil_rotate_deg)`."""
+    """Apply deterministic legacy scan rotation/blur/specks and return `(degraded_img, pil_rotate_deg)`."""
     from PIL import Image, ImageEnhance, ImageFilter
 
     if scan_noise == "none":
@@ -332,17 +550,71 @@ def _apply_scan_degradation(img: Any, *, scan_noise: str, seed: int) -> tuple[An
     return out, angle
 
 
+def apply_capture_degradation(
+    img: Any,
+    *,
+    capture_preset: str = "clean",
+    scan_noise: str = "none",
+    seed: int = 0,
+) -> tuple[Any, float, Homography3x3, dict[str, Any]]:
+    """Apply physical capture preset (`clean`, `office_scan`, `shop_floor_photo`) and return exact geometry metadata.
+
+    Returns `(degraded_img, pil_rotate_deg, homography, degradation_meta)`.
+    """
+    if capture_preset not in CAPTURE_PRESETS:
+        raise ValueError(f"Unknown capture_preset {capture_preset!r}; expected one of {CAPTURE_PRESETS}")
+
+    if capture_preset == "clean":
+        out, pil_rotate_deg = _apply_scan_degradation(img, scan_noise=scan_noise, seed=seed)
+        return (
+            out,
+            pil_rotate_deg,
+            IDENTITY_HOMOGRAPHY,
+            {"capture_preset": "clean", "scan_noise": scan_noise, "pil_rotate_deg": round(pil_rotate_deg, 5)},
+        )
+
+    work = img
+    if capture_preset == "shop_floor_photo":
+        work = _apply_paper_crease_and_smudge(work, seed=seed)
+
+    homography = build_capture_homography(work.width, work.height, capture_preset=capture_preset, seed=seed)
+    bg_fill = (244, 243, 239) if capture_preset == "office_scan" else (218, 214, 206)
+    warped = warp_image_with_homography(work, homography, fillcolor=bg_fill)
+    degraded, opt_meta = _apply_optical_and_sensor_degradation(
+        warped,
+        capture_preset=capture_preset,
+        seed=seed,
+    )
+    if scan_noise != "none":
+        degraded, pil_rot = _apply_scan_degradation(degraded, scan_noise=scan_noise, seed=seed)
+    else:
+        pil_rot = 0.0
+    return (
+        degraded,
+        pil_rot,
+        homography,
+        {
+            "capture_preset": capture_preset,
+            "scan_noise": scan_noise,
+            "pil_rotate_deg": round(pil_rot, 5),
+            **opt_meta,
+        },
+    )
+
+
 def rasterize_drawing_png_with_obb(
     svg_text: str,
     obb_annotations: list[Obb9Annotation],
     *,
     output_path: Path | None = None,
     scan_noise: str = "none",
+    capture_preset: str = "clean",
+    homography: Homography3x3 | None = None,
     seed: int = 0,
     scale: float = 1.5,
     pad_px: int = 0,
 ) -> tuple[bytes, int, int, list[dict[str, Any]]]:
-    """Rasterize SVG to PNG and map SVG OBBs through exact scale, padding, and scan rotation."""
+    """Rasterize SVG to PNG and map SVG OBBs through exact scale, padding, capture homography, and rotation."""
     from PIL import Image
 
     vw, vh = 1040.0, 680.0
@@ -363,8 +635,38 @@ def rasterize_drawing_png_with_obb(
         img, vw, vh = _render_svg_pillow(svg_text, scale=scale, pad_px=pad_px)
 
     assert img is not None
-    img, pil_rotate_deg = _apply_scan_degradation(img, scan_noise=scan_noise, seed=seed)
+    if homography is not None:
+        warped = warp_image_with_homography(img, homography, fillcolor=(244, 243, 239))
+        if capture_preset != "clean":
+            img, _ = _apply_optical_and_sensor_degradation(warped, capture_preset=capture_preset, seed=seed)
+        else:
+            img = warped
+        img, pil_rotate_deg = _apply_scan_degradation(img, scan_noise=scan_noise, seed=seed)
+        active_h = homography
+    else:
+        img, pil_rotate_deg, active_h, _ = apply_capture_degradation(
+            img,
+            capture_preset=capture_preset,
+            scan_noise=scan_noise,
+            seed=seed,
+        )
+
     iw, ih = img.size
+    if abs(pil_rotate_deg) > 1e-12 and active_h != IDENTITY_HOMOGRAPHY:
+        # `pil_rotate_deg` happened AFTER `active_h`, so fold post-homography rotation into `active_h`
+        rot_cw = math.radians(-float(pil_rotate_deg))
+        rc, rs = math.cos(rot_cw), math.sin(rot_cw)
+        icx, icy = iw / 2.0, ih / 2.0
+        h_post_rot: Homography3x3 = (
+            (rc, -rs, icx - rc * icx + rs * icy),
+            (rs, rc, icy - rs * icx - rc * icy),
+            (0.0, 0.0, 1.0),
+        )
+        composed_h = homography_matmul(h_post_rot, active_h)
+        rot_for_proj = 0.0
+    else:
+        composed_h = active_h
+        rot_for_proj = pil_rotate_deg
 
     projected = project_obb_annotations_to_png(
         obb_annotations,
@@ -374,7 +676,8 @@ def rasterize_drawing_png_with_obb(
         png_height=ih,
         pad_x=float(pad_px),
         pad_y=float(pad_px),
-        pil_rotate_deg=pil_rotate_deg,
+        pil_rotate_deg=rot_for_proj,
+        homography=None if composed_h == IDENTITY_HOMOGRAPHY else composed_h,
     )
 
     buf = io.BytesIO()
@@ -394,10 +697,11 @@ def rasterize_drawing_png(
     visible_notes: list[str] | None = None,
     output_path: Path | None = None,
     scan_noise: str = "none",  # "none" | "low" | "medium" | "high"
+    capture_preset: str = "clean",
     seed: int = 0,
     scale: float = 1.5,
 ) -> bytes:
-    """Render SVG to PNG bytes with optional deterministic scan degradation."""
+    """Render SVG to PNG bytes with optional deterministic scan/shop-floor capture degradation."""
     from PIL import Image, ImageDraw
 
     img: Image.Image | None = None
@@ -426,7 +730,12 @@ def rasterize_drawing_png(
                     y += 20
 
     assert img is not None
-    img, _ = _apply_scan_degradation(img, scan_noise=scan_noise, seed=seed)
+    img, _, _, _ = apply_capture_degradation(
+        img,
+        capture_preset=capture_preset,
+        scan_noise=scan_noise,
+        seed=seed,
+    )
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
