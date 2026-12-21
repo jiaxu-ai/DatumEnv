@@ -66,3 +66,26 @@ def test_board_json_and_standalone_demo_integrity() -> None:
     assert "__INLINED_DEMO_DATA__" not in html
     assert "a1_precheck" in html and "a2_revdiff_dfm" in html and "a3_cad_process" in html
     assert re.search(r"<script>.*const DEMO_DATA = \{", html, flags=re.S)
+
+
+def test_public_repo_hygiene_no_private_ips_paths_or_internal_hosts() -> None:
+    """Ensure public open-source files never leak private LAN/Tailscale IPs or developer paths."""
+    forbidden_patterns = [
+        re.compile(r"/" + r"Users/[A-Za-z0-9._-]+"),
+        re.compile(r"\b192" + r"\.168\.\d{1,3}\.\d{1,3}\b"),
+        re.compile(r"\b100" + r"\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
+        re.compile(r"\bjy" + r"00[1-9]\b", re.IGNORECASE),
+    ]
+    for path in sorted(REPO.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(REPO)
+        if any(part.startswith(".") or part in ("__pycache__", "artifacts", "dist") for part in rel.parts):
+            continue
+        if path.suffix.lower() not in (".py", ".md", ".yaml", ".yml", ".json", ".toml", ".html"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for pat in forbidden_patterns:
+            match = pat.search(text)
+            assert match is None, f"Public hygiene violation in {rel}: matched {match.group(0)!r}"
+

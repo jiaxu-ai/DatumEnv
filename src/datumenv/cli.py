@@ -80,6 +80,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--export-obb9", action="store_true", help="Also export pixel-exact 9-class OBB PNGs, YOLO-OBB labels, and obb9_manifest.json")
     p_export.add_argument("--no-handwritten-revisions", action="store_true", help="Omit handwritten revision redline overlays during --export-obb9")
     p_export.add_argument("--scan-noise", type=str, default="none", choices=["none", "low", "medium", "high"])
+    p_export.add_argument(
+        "--capture-preset",
+        type=str,
+        default="clean",
+        choices=["clean", "office_scan", "shop_floor_photo", "mixed"],
+        help="Physical capture realism preset with exact homography OBB projection",
+    )
     p_export.add_argument("--skip-audit-marker", action="store_true")
 
     p_adapt = sub.add_parser("export-adapters", help="Export batch for Prime Intellect verifiers or Harbor")
@@ -214,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
             args.out,
             render_png=args.png,
             scan_noise=args.scan_noise,
+            capture_preset=args.capture_preset,
             require_audit_marker=not args.skip_audit_marker,
             export_obb9=args.export_obb9,
             include_handwritten_revisions=not args.no_handwritten_revisions,

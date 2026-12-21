@@ -847,6 +847,233 @@ def _obb_handwritten_revision(
     )
 
 
+def _obb_dogleg_fanout_callout(
+    tips: list[tuple[float, float]],
+    elbow: tuple[float, float],
+    shelf_cx: float,
+    shelf_cy: float,
+    class_name: str,
+    callout_text: str,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    view: str = "top",
+) -> str:
+    """Render a multi-leader `arrowhead` fan-out + dogleg折线 callout targeting multiple holes in a pattern."""
+    clean = _clean_obb_text(callout_text)
+    tw, _ = measure_svg_text(clean, 10.0)
+    w_box = tw + 4.0
+    ex, ey = elbow
+    knee_x = shelf_cx - 0.5 * w_box - 5.0 if shelf_cx >= ex else shelf_cx + 0.5 * w_box + 5.0
+    shelf_edge_x = shelf_cx - 0.5 * w_box if shelf_cx >= ex else shelf_cx + 0.5 * w_box
+
+    parts: list[str] = [
+        f'<polyline points="{ex:.2f},{ey:.2f} {knee_x:.2f},{shelf_cy:.2f} {shelf_edge_x:.2f},{shelf_cy:.2f}" '
+        f'fill="none" stroke="{color}" stroke-width="0.95"/>'
+    ]
+    for tx, ty in tips:
+        arr_ang = math.degrees(math.atan2(ty - ey, tx - ex))
+        parts.append(
+            f'<line x1="{tx:.2f}" y1="{ty:.2f}" x2="{ex:.2f}" y2="{ey:.2f}" stroke="{color}" stroke-width="0.9"/>'
+        )
+        parts.append(_obb_arrow(tx, ty, arr_ang, color, collector, view=view))
+    parts.append(
+        _obb_text_stamp(
+            class_name,
+            shelf_cx,
+            shelf_cy,
+            clean,
+            color,
+            bg_color,
+            collector,
+            font_size=10.0,
+            angle_deg=0.0,
+            view=view,
+        )
+    )
+    return "".join(parts)
+
+
+def _obb_stacked_gdt_datum_roughness(
+    cx: float,
+    cy: float,
+    symbol_kind: str,
+    tol_text: str,
+    datums: list[str],
+    attached_datum_label: str,
+    ra_text: str,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    leader_tip: tuple[float, float] | None = None,
+    view: str = "top",
+) -> str:
+    """Render a tightly stacked Feature Control Frame (`gdt`) + attached `datum` symbol + shelf `roughness` symbol."""
+    parts = [
+        _obb_gdt_frame(
+            cx,
+            cy,
+            symbol_kind,
+            tol_text,
+            datums,
+            color,
+            bg_color,
+            collector,
+            leader_tip=leader_tip,
+            view=view,
+        ),
+        f'<line x1="{cx - 22.0:.2f}" y1="{cy + 10.0:.2f}" x2="{cx - 22.0:.2f}" y2="{cy + 13.5:.2f}" stroke="{color}" stroke-width="1.2"/>',
+        _obb_datum_symbol(
+            cx - 22.0,
+            cy + 13.5,
+            attached_datum_label,
+            color,
+            bg_color,
+            collector,
+            orientation="bottom",
+            view=view,
+        ),
+        f'<line x1="{cx - 8.0:.2f}" y1="{cy + 34.0:.2f}" x2="{cx + 48.0:.2f}" y2="{cy + 34.0:.2f}" stroke="{color}" stroke-width="0.95"/>',
+        _obb_roughness_symbol(
+            cx + 22.0,
+            cy + 25.0,
+            ra_text,
+            color,
+            bg_color,
+            collector,
+            angle_deg=0.0,
+            view=view,
+        ),
+    ]
+    return "".join(parts)
+
+
+def _obb_section_cutting_tag(
+    tag_cx: float,
+    tag_cy: float,
+    label: str,
+    arrow_tip: tuple[float, float],
+    arrow_dir_deg: float,
+    color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+    *,
+    view: str = "front",
+) -> str:
+    """Render a cutting-plane L-bar with directional projection `arrowhead` and alphabetic/numeric `section_tag`."""
+    ax, ay = arrow_tip
+    rad = math.radians(arrow_dir_deg)
+    bx = ax - 14.0 * math.cos(rad)
+    by = ay - 14.0 * math.sin(rad)
+    return "".join(
+        [
+            f'<line x1="{bx:.2f}" y1="{by:.2f}" x2="{ax:.2f}" y2="{ay:.2f}" stroke="{color}" stroke-width="1.4"/>',
+            f'<line x1="{bx - 5.0 * math.sin(rad):.2f}" y1="{by + 5.0 * math.cos(rad):.2f}" '
+            f'x2="{bx + 5.0 * math.sin(rad):.2f}" y2="{by - 5.0 * math.cos(rad):.2f}" stroke="{color}" stroke-width="2.2"/>',
+            _obb_arrow(ax, ay, arrow_dir_deg, color, collector, view=view),
+            _obb_text_stamp(
+                "section_tag",
+                tag_cx,
+                tag_cy,
+                label,
+                color,
+                bg_color,
+                collector,
+                font_size=10.0,
+                view=view,
+                boxed=True,
+            ),
+        ]
+    )
+
+
+def _obb_crossed_nominal_with_revision(
+    nominal_cx: float,
+    nominal_cy: float,
+    old_val: str,
+    new_val: str,
+    tol_delta: str,
+    rng: random.Random,
+    dim_color: str,
+    bg_color: str,
+    collector: list[Obb9Annotation],
+) -> str:
+    """Render a crossed-out printed `dimension` nominal paired with an adjacent tilted `handwritten_revision` delta/tolerance."""
+    ink = rng.choice(["#B91C1C", "#1E40AF"])
+    ang = round(rng.uniform(-6.2, 6.2), 2)
+
+    printed_clean = _clean_obb_text(old_val)
+    pw, ph = measure_svg_text(printed_clean, 10.0)
+    pw_box = pw + 3.0
+    ph_box = ph + 2.0
+    collector.append(
+        Obb9Annotation.create(
+            "dimension",
+            nominal_cx,
+            nominal_cy,
+            pw_box,
+            ph_box,
+            0.0,
+            text=printed_clean,
+            view="sheet",
+        )
+    )
+    px0 = nominal_cx - 0.5 * pw_box
+    py0 = nominal_cy - 0.5 * ph_box
+    s_jit = rng.uniform(-0.8, 0.8)
+    printed_struck_svg = (
+        f'<g class="obb-dimension-crossed">'
+        f'<rect x="{px0:.2f}" y="{py0:.2f}" width="{pw_box:.2f}" height="{ph_box:.2f}" fill="{bg_color}"/>'
+        f'<text x="{nominal_cx:.2f}" y="{nominal_cy + 3.4:.2f}" text-anchor="middle" '
+        f'font-size="10.0" font-weight="600" fill="{dim_color}">{_esc(printed_clean)}</text>'
+        f'<line x1="{px0 + 2.5:.2f}" y1="{py0 + ph_box - 2.5 + s_jit:.2f}" '
+        f'x2="{px0 + pw_box - 2.5:.2f}" y2="{py0 + 2.5 - s_jit:.2f}" stroke="{ink}" stroke-width="1.7"/>'
+        f'<line x1="{px0 + 3.5:.2f}" y1="{nominal_cy + 1.2:.2f}" '
+        f'x2="{px0 + pw_box - 3.5:.2f}" y2="{nominal_cy - 1.2:.2f}" stroke="{ink}" stroke-width="1.2"/>'
+        f"</g>"
+    )
+
+    rev_text = f"{new_val} {tol_delta}".strip()
+    rw_text, _ = measure_svg_text(rev_text, 10.2)
+    w_box = max(88.0, rw_text + 22.0)
+    h_box = 27.0
+    rev_cx = nominal_cx + 0.5 * pw_box + 9.5 + 0.5 * w_box
+    rev_cy = nominal_cy - 1.5
+    collector.append(
+        Obb9Annotation.create(
+            "handwritten_revision",
+            rev_cx,
+            rev_cy,
+            w_box,
+            h_box,
+            ang,
+            text=rev_text,
+            view="sheet",
+        )
+    )
+    x0 = rev_cx - 0.5 * w_box
+    y0 = rev_cy - 0.5 * h_box
+    j1 = rng.uniform(-1.1, 1.1)
+    j2 = rng.uniform(-1.1, 1.1)
+    rev_svg = (
+        f'<line x1="{nominal_cx + 0.5 * pw_box + 1.5:.2f}" y1="{nominal_cy:.2f}" '
+        f'x2="{x0 - 2.0:.2f}" y2="{rev_cy:.2f}" stroke="{ink}" stroke-width="1.15" stroke-dasharray="3,2"/>'
+        f'<g class="obb-handwritten-revision" transform="rotate({ang:.2f} {rev_cx:.2f} {rev_cy:.2f})">'
+        f'<rect x="{x0:.2f}" y="{y0:.2f}" width="{w_box:.2f}" height="{h_box:.2f}" fill="{bg_color}"/>'
+        f'<polygon points="{x0 + 4.0:.2f},{y0 + 19.5:.2f} {x0 + 12.5:.2f},{y0 + 19.5:.2f} {x0 + 8.25:.2f},{y0 + 10.5:.2f}" '
+        f'fill="none" stroke="{ink}" stroke-width="1.4"/>'
+        f'<text x="{x0 + 15.5 + 0.5 * (w_box - 19.0):.2f}" y="{rev_cy + 3.4:.2f}" text-anchor="middle" '
+        f'font-size="10.2" font-weight="700" fill="{ink}">{_esc(rev_text)}</text>'
+        f'<polyline points="{x0 + 5.0:.2f},{y0 + 22.8:.2f} {x0 + 0.36 * w_box:.2f},{y0 + 21.6 + j1:.2f} '
+        f'{x0 + 0.72 * w_box:.2f},{y0 + 23.0 + j2:.2f} {x0 + w_box - 4.0:.2f},{y0 + 21.5:.2f}" '
+        f'fill="none" stroke="{ink}" stroke-width="1.45"/>'
+        f"</g>"
+    )
+    return printed_struck_svg + rev_svg
+
+
 def _obb_view_boxes(projection: str) -> dict[str, tuple[float, float, float, float]]:
     if projection == "third_angle":
         return {
@@ -907,30 +1134,59 @@ def _render_plate_views_obb(
     if "D05" in dims:
         elems.append(_obb_dim_v(x0 + rw + 26.0, tcy - py * scale / 2.0, tcy + py * scale / 2.0, x0 + rw, dims["D05"].display_text, dim_c, bg_c, collector, balloon_id=dims["D05"].balloon_id, view="top", text_left=False))
 
-    # Tapped pilot / mounting thread callout (Class 1: thread)
+    # Multi-leader dogleg折线 thread callout fanning out to two mounting holes in the pattern
     is_imperial = spec.revision.standard == "asme" or spec.revision.unit == "inch"
     th_label = "4x1/4-20 UNC-2B" if is_imperial else f"4xM{max(5, int(round(hd)))}x1.0-6H"
+    hx_bl = tcx - 0.5 * px * scale
     hx_br = tcx + 0.5 * px * scale
-    hy_br = tcy + 0.5 * py * scale
-    elems.append(_obb_thread_callout(hx_br, hy_br, x0 + rw + 68.0, y0 + rh + 24.0, th_label, dim_c, bg_c, collector, view="top"))
-
-    # Slot GD&T Feature Control Frame (Class 2: gdt)
+    hy_bot = tcy + 0.5 * py * scale
+    r_outer = max(4.5, cbd * scale / 2.0)
     elems.append(
-        _obb_gdt_frame(
-            tcx - 10.0,
-            y0 + rh + 32.0,
-            "position",
-            "Ø0.05",
-            ["A", "B"],
+        _obb_dogleg_fanout_callout(
+            [(hx_bl, hy_bot + r_outer), (hx_br, hy_bot + r_outer)],
+            (hx_br + 14.0, y0 + rh + 12.0),
+            x0 + rw + 92.0,
+            y0 + rh + 24.0,
+            "thread",
+            th_label,
             dim_c,
             bg_c,
             collector,
-            leader_tip=(tcx - 10.0, y0 + rh),
             view="top",
         )
     )
-    # Cutting-plane tag A-A (Class 7: section_tag)
-    elems.append(_obb_text_stamp("section_tag", x0 - 26.0, y0 + rh + 28.0, "A-A", out_c, bg_c, collector, font_size=10.2, view="top", boxed=True))
+
+    # Stacked GD&T + Datum C + Roughness cluster below center slot
+    elems.append(
+        _obb_stacked_gdt_datum_roughness(
+            tcx - 16.0,
+            y0 + rh + 28.0,
+            "position",
+            "Ø0.05",
+            ["A", "B"],
+            "C",
+            "Ra 1.6",
+            dim_c,
+            bg_c,
+            collector,
+            leader_tip=(tcx - 16.0, y0 + rh),
+            view="top",
+        )
+    )
+    # Alphabetic cutting-plane tag G-G with projection arrow
+    elems.append(
+        _obb_section_cutting_tag(
+            x0 - 34.0,
+            y0 + rh + 28.0,
+            "G-G",
+            (x0 - 10.0, y0 + rh + 10.0),
+            0.0,
+            out_c,
+            bg_c,
+            collector,
+            view="top",
+        )
+    )
 
     # Front view
     fcx, fcy, _, _ = boxes["front"]
@@ -948,13 +1204,28 @@ def _render_plate_views_obb(
     elems.append(_obb_tilted_leader_dim(fx0 + rw, fy0 + 5.0, 26.0, 44.0, chamfer_txt, dim_c, bg_c, collector, view="front"))
     elems.append(_obb_datum_symbol(fcx - 38.0, fy0 + ft_px, "A", out_c, bg_c, collector, orientation="bottom", view="front"))
     elems.append(_obb_roughness_symbol(fcx + 38.0, fy0 + ft_px + 14.0, "Ra 3.2", out_c, bg_c, collector, angle_deg=0.0, view="front"))
+    # Numeric cutting-plane tag 15-15 on front left
+    elems.append(
+        _obb_section_cutting_tag(
+            fx0 - 44.0,
+            fcy,
+            "15-15",
+            (fx0 - 10.0, fcy),
+            0.0,
+            out_c,
+            bg_c,
+            collector,
+            view="front",
+        )
+    )
 
-    # Side Section A-A view
+    # Side Section G-G / 15-15 view
     scx, scy, _, _ = boxes["side"]
     sw_v = W * scale
     sx0, sy0 = scx - sw_v / 2.0, scy - ft_px / 2.0
     elems.append(f'<rect x="{sx0:.1f}" y="{sy0:.1f}" width="{sw_v:.1f}" height="{ft_px:.1f}" fill="url(#hatch45)" stroke="{out_c}" stroke-width="2.0"/>')
-    elems.append(_obb_text_stamp("section_tag", scx, sy0 - 34.0, "SECTION A-A", out_c, bg_c, collector, font_size=10.8, view="side"))
+    elems.append(_obb_text_stamp("section_tag", scx, sy0 - 34.0, "SECTION G-G", out_c, bg_c, collector, font_size=10.8, view="side"))
+    elems.append(_obb_text_stamp("section_tag", scx, sy0 + ft_px + 26.0, "SECTION 15-15", out_c, bg_c, collector, font_size=10.0, view="side", boxed=True))
     if "D03" in dims:
         elems.append(_obb_dim_v(sx0 - 26.0, sy0, sy0 + ft_px, sx0, dims["D03"].display_text, dim_c, bg_c, collector, balloon_id=dims["D03"].balloon_id, view="side", text_left=True))
     elems.append(_obb_datum_symbol(sx0 + sw_v, scy, "B", out_c, bg_c, collector, orientation="right", view="side"))
@@ -987,10 +1258,12 @@ def _render_flange_views_obb(
     elems.append(f'<circle cx="{fcx:.1f}" cy="{fcy:.1f}" r="{r_pcd:.1f}" fill="none" stroke="{ctr_c}" stroke-width="0.9" stroke-dasharray="9,3,2,3"/>')
     elems.append(f'<line x1="{fcx - r_base - 12:.1f}" y1="{fcy:.1f}" x2="{fcx + r_base + 12:.1f}" y2="{fcy:.1f}" stroke="{ctr_c}" stroke-width="0.8" stroke-dasharray="10,3,2,3"/>')
     elems.append(f'<line x1="{fcx:.1f}" y1="{fcy - r_base - 12:.1f}" x2="{fcx:.1f}" y2="{fcy + r_base + 12:.1f}" stroke="{ctr_c}" stroke-width="0.8" stroke-dasharray="10,3,2,3"/>')
+    hole_pts: list[tuple[float, float]] = []
     for i in range(nb):
         ang = 2.0 * math.pi * i / nb + math.pi / 4.0
         hx = fcx + r_pcd * math.cos(ang)
         hy = fcy + r_pcd * math.sin(ang)
+        hole_pts.append((hx, hy))
         elems.append(f'<circle cx="{hx:.1f}" cy="{hy:.1f}" r="{max(3.0, bolt_d * scale / 2):.1f}" fill="none" stroke="{out_c}" stroke-width="1.4"/>')
 
     if "D01" in dims:
@@ -1011,35 +1284,65 @@ def _render_flange_views_obb(
     )
     is_imperial = spec.revision.standard == "asme" or spec.revision.unit == "inch"
     th_label = f"{nb}x1/4-20 UNC-2B" if is_imperial else f"{nb}xM{max(5, int(round(bolt_d)))}-6H EQS"
-    hx_bl = fcx - r_pcd * 0.7071
-    hy_bl = fcy + r_pcd * 0.7071
-    elems.append(_obb_thread_callout(hx_bl, hy_bl, fcx - r_base - 48.0, fcy + r_base + 14.0, th_label, dim_c, bg_c, collector, view="front"))
-    elems.append(_obb_text_stamp("section_tag", fcx + 12.0, fcy + r_base + 22.0, "A-A", out_c, bg_c, collector, font_size=10.2, view="front", boxed=True))
-
-    # Auxiliary Boss & Bore Seating View in third orthographic slot (`boxes["top"]`)
-    acx, acy, _, _ = boxes["top"]
-    elems.append(f'<circle cx="{acx:.1f}" cy="{acy:.1f}" r="{r_boss:.1f}" fill="none" stroke="{out_c}" stroke-width="1.9"/>')
-    elems.append(f'<circle cx="{acx:.1f}" cy="{acy:.1f}" r="{r_bore:.1f}" fill="none" stroke="{out_c}" stroke-width="1.7"/>')
-    elems.append(_obb_text_stamp("section_tag", acx, acy - r_boss - 34.0, "DETAIL B (2:1)", out_c, bg_c, collector, font_size=10.2, view="top"))
-    if "D04" in dims:
-        elems.append(_obb_dim_h(acx - r_boss, acx + r_boss, acy + r_boss + 20.0, acy + r_boss, dims["D04"].display_text, dim_c, bg_c, collector, balloon_id=dims["D04"].balloon_id, view="top", text_above=False))
+    # Multi-leader dogleg折线 callout fanning out to two left-side PCD bolt holes
+    left_holes = sorted(hole_pts, key=lambda pt: pt[0])[:2]
     elems.append(
-        _obb_gdt_frame(
-            acx + r_boss + 68.0,
-            acy - 16.0,
-            "concentricity",
-            "Ø0.03",
-            ["A", "B"],
+        _obb_dogleg_fanout_callout(
+            left_holes,
+            (fcx - r_base - 14.0, fcy + 12.0),
+            fcx - r_base - 64.0,
+            fcy + r_base + 18.0,
+            "thread",
+            th_label,
             dim_c,
             bg_c,
             collector,
-            leader_tip=(acx + r_boss, acy - 16.0),
+            view="front",
+        )
+    )
+    # Numeric cutting-plane tag 15-15 + Alphabetic detail section tag G-G
+    elems.append(
+        _obb_section_cutting_tag(
+            fcx + 18.0,
+            fcy + r_base + 24.0,
+            "15-15",
+            (fcx + 18.0, fcy + r_base + 4.0),
+            -90.0,
+            out_c,
+            bg_c,
+            collector,
+            view="front",
+        )
+    )
+    elems.append(_obb_text_stamp("section_tag", fcx + r_base + 34.0, fcy - r_base + 4.0, "G-G", out_c, bg_c, collector, font_size=10.0, view="front", boxed=True))
+
+    # Auxiliary Boss & Bore Seating View (`SECTION G-G`) in third orthographic slot (`boxes["top"]`)
+    acx, acy, _, _ = boxes["top"]
+    elems.append(f'<circle cx="{acx:.1f}" cy="{acy:.1f}" r="{r_boss:.1f}" fill="none" stroke="{out_c}" stroke-width="1.9"/>')
+    elems.append(f'<circle cx="{acx:.1f}" cy="{acy:.1f}" r="{r_bore:.1f}" fill="none" stroke="{out_c}" stroke-width="1.7"/>')
+    elems.append(_obb_text_stamp("section_tag", acx, acy - r_boss - 34.0, "SECTION G-G (2:1)", out_c, bg_c, collector, font_size=10.2, view="top"))
+    if "D04" in dims:
+        elems.append(_obb_dim_h(acx - r_boss, acx + r_boss, acy + r_boss + 20.0, acy + r_boss, dims["D04"].display_text, dim_c, bg_c, collector, balloon_id=dims["D04"].balloon_id, view="top", text_above=False))
+    # Stacked GD&T + Datum C + Roughness cluster beside auxiliary seating view
+    elems.append(
+        _obb_stacked_gdt_datum_roughness(
+            acx + r_boss + 76.0,
+            acy - 22.0,
+            "concentricity",
+            "Ø0.03",
+            ["A", "B"],
+            "C",
+            "Ra 0.8",
+            dim_c,
+            bg_c,
+            collector,
+            leader_tip=(acx + r_boss, acy - 14.0),
             view="top",
         )
     )
     elems.append(_obb_roughness_symbol(acx - r_boss - 42.0, acy, "Ra 0.8", out_c, bg_c, collector, angle_deg=-90.0, view="top"))
 
-    # Full Section A-A in Side view slot
+    # Full Section 15-15 in Side view slot
     scx, scy, _, _ = boxes["side"]
     h_scale = min(106.0 / th, scale * 1.55)
     bh_px, th_px = bh * h_scale, th * h_scale
@@ -1053,7 +1356,7 @@ def _render_flange_views_obb(
         pts = f"{x_in:.1f},{y_bot:.1f} {x_out:.1f},{y_bot:.1f} {x_out:.1f},{y_step:.1f} {x_boss:.1f},{y_step:.1f} {x_boss:.1f},{y_top:.1f} {x_in:.1f},{y_top:.1f}"
         elems.append(f'<polygon points="{pts}" fill="url(#hatch45)" stroke="{out_c}" stroke-width="1.9"/>')
     elems.append(f'<line x1="{scx:.1f}" y1="{y_top - 10:.1f}" x2="{scx:.1f}" y2="{y_bot + 10:.1f}" stroke="{ctr_c}" stroke-width="0.9" stroke-dasharray="10,3,2,3"/>')
-    elems.append(_obb_text_stamp("section_tag", scx, y_top - 34.0, "SECTION A-A", out_c, bg_c, collector, font_size=10.8, view="side"))
+    elems.append(_obb_text_stamp("section_tag", scx, y_top - 34.0, "SECTION 15-15", out_c, bg_c, collector, font_size=10.8, view="side"))
 
     if "D02" in dims:
         elems.append(_obb_dim_v(scx + r_base + 26.0, y_step, y_bot, scx + r_base, dims["D02"].display_text, dim_c, bg_c, collector, balloon_id=dims["D02"].balloon_id, view="side", text_left=False))
@@ -1110,6 +1413,20 @@ def _render_bracket_views_obb(
     )
     elems.append(_obb_datum_symbol(x0 + 0.5 * t_px, y_top, "B", out_c, bg_c, collector, orientation="top", view="front"))
     elems.append(_obb_roughness_symbol(x0 + l_px + 42.0, y_bot - 8.0, "Ra 3.2", out_c, bg_c, collector, angle_deg=0.0, view="front"))
+    # Numeric cutting-plane tag 15-15 across gusset rib
+    elems.append(
+        _obb_section_cutting_tag(
+            x0 + l_px + 46.0,
+            y_top - 16.0,
+            "15-15",
+            (x0 + l_px + 10.0, y_top - 16.0),
+            180.0,
+            out_c,
+            bg_c,
+            collector,
+            view="front",
+        )
+    )
 
     # Top view
     tcx, tcy, _, _ = boxes["top"]
@@ -1119,38 +1436,73 @@ def _render_bracket_views_obb(
     elems.append(f'<line x1="{tx0 + t_px:.1f}" y1="{ty0:.1f}" x2="{tx0 + t_px:.1f}" y2="{ty0 + w_px:.1f}" stroke="{out_c}" stroke-width="1.5"/>')
     rt_px = max(6.0, p["rib_t"] * scale)
     elems.append(f'<rect x="{tx0 + t_px:.1f}" y="{tcy - rt_px / 2:.1f}" width="{l_px - t_px - 10:.1f}" height="{rt_px:.1f}" fill="none" stroke="{out_c}" stroke-width="1.3"/>')
-    for sy in (-0.28, 0.28):
-        elems.append(f'<circle cx="{tx0 + l_px * 0.68:.1f}" cy="{tcy + sy * w_px:.1f}" r="{max(3.5, p["base_hole_d"] * scale / 2):.1f}" fill="none" stroke="{out_c}" stroke-width="1.4"/>')
+    hole_r = max(3.5, p["base_hole_d"] * scale / 2.0)
+    hole_x = tx0 + l_px * 0.68
+    hole_y1 = tcy - 0.28 * w_px
+    hole_y2 = tcy + 0.28 * w_px
+    for hy in (hole_y1, hole_y2):
+        elems.append(f'<circle cx="{hole_x:.1f}" cy="{hy:.1f}" r="{hole_r:.1f}" fill="none" stroke="{out_c}" stroke-width="1.4"/>')
 
     if "D02" in dims:
         elems.append(_obb_dim_v(tx0 - 26.0, ty0, ty0 + w_px, tx0, dims["D02"].display_text, dim_c, bg_c, collector, balloon_id=dims["D02"].balloon_id, view="top", text_left=True))
     is_imperial = spec.revision.standard == "asme" or spec.revision.unit == "inch"
     th_label = "2x1/4-20 UNC-2B" if is_imperial else f"2xM{max(5, int(round(p['base_hole_d'])))}x1.0-6H"
-    elems.append(_obb_thread_callout(tx0 + l_px * 0.68, tcy - 0.28 * w_px, tx0 + l_px + 64.0, ty0 - 12.0, th_label, dim_c, bg_c, collector, view="top"))
+    # Multi-leader dogleg折线 thread callout fanning out to both mounting holes
     elems.append(
-        _obb_gdt_frame(
-            tcx + 22.0,
-            ty0 + w_px + 30.0,
-            "position",
-            "Ø0.08",
-            ["A", "B", "C"],
+        _obb_dogleg_fanout_callout(
+            [(hole_x + hole_r, hole_y1), (hole_x + hole_r, hole_y2)],
+            (tx0 + l_px + 18.0, tcy - 4.0),
+            tx0 + l_px + 84.0,
+            ty0 - 12.0,
+            "thread",
+            th_label,
             dim_c,
             bg_c,
             collector,
-            leader_tip=(tcx + 22.0, ty0 + w_px),
             view="top",
         )
     )
-    elems.append(_obb_text_stamp("section_tag", tx0 - 24.0, ty0 + w_px + 26.0, "B-B", out_c, bg_c, collector, font_size=10.2, view="top", boxed=True))
+    # Stacked GD&T + Datum C + Roughness cluster below base edge
+    elems.append(
+        _obb_stacked_gdt_datum_roughness(
+            tcx + 24.0,
+            ty0 + w_px + 26.0,
+            "position",
+            "Ø0.08",
+            ["A", "B", "C"],
+            "C",
+            "Ra 1.6",
+            dim_c,
+            bg_c,
+            collector,
+            leader_tip=(tcx + 24.0, ty0 + w_px),
+            view="top",
+        )
+    )
+    # Alphabetic cutting-plane tag G-G
+    elems.append(
+        _obb_section_cutting_tag(
+            tx0 - 34.0,
+            ty0 + w_px + 26.0,
+            "G-G",
+            (tx0 - 10.0, ty0 + w_px + 8.0),
+            0.0,
+            out_c,
+            bg_c,
+            collector,
+            view="top",
+        )
+    )
 
-    # Side view (YZ upright face / Section B-B)
+    # Side view (YZ upright face / Section G-G & 15-15)
     scx, scy, _, _ = boxes["side"]
     sx0, sy0 = scx - w_px / 2.0, scy - h_px / 2.0
     elems.append(f'<rect x="{sx0:.1f}" y="{sy0:.1f}" width="{w_px:.1f}" height="{h_px:.1f}" fill="none" stroke="{out_c}" stroke-width="2.0"/>')
     for sx in (-0.28, 0.28):
         elems.append(f'<circle cx="{scx + sx * w_px:.1f}" cy="{sy0 + h_px * 0.38:.1f}" r="{max(3.5, p["side_hole_d"] * scale / 2):.1f}" fill="none" stroke="{out_c}" stroke-width="1.4"/>')
     elems.append(f'<line x1="{scx:.1f}" y1="{sy0 - 10:.1f}" x2="{scx:.1f}" y2="{sy0 + h_px + 10:.1f}" stroke="{ctr_c}" stroke-width="0.8" stroke-dasharray="10,3,2,3"/>')
-    elems.append(_obb_text_stamp("section_tag", scx, sy0 - 32.0, "SECTION B-B", out_c, bg_c, collector, font_size=10.8, view="side"))
+    elems.append(_obb_text_stamp("section_tag", scx, sy0 - 32.0, "SECTION G-G", out_c, bg_c, collector, font_size=10.8, view="side"))
+    elems.append(_obb_text_stamp("section_tag", scx, sy0 + h_px + 66.0, "SECTION 15-15", out_c, bg_c, collector, font_size=10.0, view="side", boxed=True))
 
     side_txt = f"2xØ{p['side_hole_d']:.1f}"
     b_side = dims["D08"].balloon_id if "D08" in dims else None
@@ -1201,10 +1553,21 @@ def render_drawing_svg_with_obb(
     if include_revisions:
         rng = random.Random(f"{spec.part_id}::{rev.revision}::{seed}")
         primary_nom = visible_dimensions[0].nominal if visible_dimensions else 80.0
-        old_s = f"{primary_nom:.1f}"
+        old_s = f"{primary_nom:.1f} +-0.10"
         delta = rng.choice([-1.5, -0.5, 0.5, 1.5, 2.0])
         new_s = f"{max(2.0, primary_nom + delta):.1f}"
-        revision_svg = _obb_handwritten_revision(484.0, 612.0, old_s, new_s, rng, palette["bg"], collector)
+        tol_delta = rng.choice(["+0.05/-0.02", "+-0.03", "H7"])
+        revision_svg = _obb_crossed_nominal_with_revision(
+            418.0,
+            614.0,
+            old_s,
+            new_s,
+            tol_delta,
+            rng,
+            palette["dim_color"],
+            palette["bg"],
+            collector,
+        )
 
     proj_lbl = (
         ("第一角投影 (1st Angle)" if rev.projection == "first_angle" else "第三角投影 (3rd Angle)")
